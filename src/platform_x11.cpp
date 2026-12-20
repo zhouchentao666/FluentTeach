@@ -14,6 +14,10 @@
 #include <fstream>
 #include <sys/stat.h>
 #include <cstdio>
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include <linux/videodev2.h>
+#include <dirent.h>
 
 namespace ft {
 
@@ -43,6 +47,9 @@ public:
         wmDelete_ = XInternAtom(dpy_, "WM_DELETE_WINDOW", False);
         XSetWMProtocols(dpy_, win_, &wmDelete_, 1);
         XMapWindow(dpy_, win_);
+        // Without an explicit focus the overlay receives no key events at all
+        // (Esc, F1, shortcuts) on minimal / no-WM X11 sessions.
+        XSetInputFocus(dpy_, win_, RevertToPointerRoot, CurrentTime);
         XFlush(dpy_);
         gc_ = XCreateGC(dpy_, win_, 0, nullptr);
         alloc(w_, h_, vis, depth);
@@ -139,6 +146,7 @@ public:
             if (auxImg_) { auxImg_->data = nullptr; XDestroyImage(auxImg_); auxImg_ = nullptr; }
             if (auxGC_) { XFreeGC(dpy_, auxGC_); auxGC_ = nullptr; }
             auxBuf_.clear(); auxW_ = auxH_ = 0;
+            XSetInputFocus(dpy_, win_, RevertToPointerRoot, CurrentTime);
             XFlush(dpy_);
             return true;
         }
@@ -163,6 +171,7 @@ public:
             Atom above = XInternAtom(dpy_, "_NET_WM_STATE_ABOVE", False);
             XChangeProperty(dpy_, auxWin_, st, XA_ATOM, 32, PropModeReplace, (unsigned char*)&above, 1);
             XRaiseWindow(dpy_, auxWin_);
+            XSetInputFocus(dpy_, auxWin_, RevertToPointerRoot, CurrentTime);
             XFlush(dpy_);
             auxGC_ = XCreateGC(dpy_, auxWin_, 0, nullptr);
             auxBuf_.assign(size_t(w)*h, 0xfffcfdff);
@@ -206,6 +215,64 @@ public:
              "X-GNOME-Autostart-enabled=true\n";
         return true;
     }
+    const uint32_t* captureScreen(int* w, int* h) override {
+        Window root = RootWindow(dpy_, screen_);
+        XImage* img = XGetImage(dpy_, root, 0, 0, w_, h_, AllPlanes, ZPixmap);
+        if (!img) return nullptr;
+        cap_.assign(size_t(w_) * h_, 0);
+        unsigned long rm = img->red_mask, gm = img->green_mask, bm = img->blue_mask;
+        auto sh = [](unsigned long m) { int n = 0; while (m && !(m & 1)) { m >>= 1; ++n; } return n; };
+        int rs = sh(rm), gs = sh(gm), bs = sh(bm);
+        for (int y = 0; y < h_; ++y) for (int x = 0; x < w_; ++x) {
+            unsigned long v = XGetPixel(img, x, y);
+            cap_[size_t(y)*w_ + x] = rgba(uint8_t((v & rm) >> rs), uint8_t((v & gm) >> gs),
+                                          uint8_t((v & bm) >> bs), 255);
+        }
+        XDestroyImage(img);
+        *w = w_; *h = h_;
+        return cap_.data();
+    }
+    const uint32_t* captureCamera(int* w, int* h) override {
+        // V4L2 read() path: no external library, no network, no server.
+        *w = *h = 0;
+        int fd = open("/dev/video0", O_RDONLY | O_NONBLOCK);
+        if (fd < 0) return nullptr;
+        struct v4l2_format fmt{}; fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        fmt.fmt.pix.width = 320; fmt.fmt.pix.height = 240;
+        fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_YUYV;
+        fmt.fmt.pix.field = V4L2_FIELD_ANY;
+        if (ioctl(fd, VIDIOC_S_FMT, &fmt) < 0 || fmt.fmt.pix.pixelformat != V4L2_PIX_FMT_YUYV) { close(fd); return nullptr; }
+        int cw = int(fmt.fmt.pix.width), ch = int(fmt.fmt.pix.height);
+        size_t need = size_t(cw)*ch*2;
+        std::vector<uint8_t> yuyv(need);
+        ssize_t got = 0;
+        for (int tries=0; tries<3 && got < ssize_t(need); ++tries) { ssize_t n=read(fd,yuyv.data(),need); if(n>0) got=n; }
+        close(fd);
+        if (got < ssize_t(need)) return nullptr;
+        camera_.assign(size_t(cw)*ch, 0);
+        for (int i=0;i<cw*ch;++i) {
+            int y0 = yuyv[2*i], u = yuyv[4*(i/2)], v = yuyv[4*(i/2)+2];
+            auto cl = [](int x){return uint8_t(x<0?0:(x>255?255:x));};
+            camera_[i] = rgba(cl(y0 + 1.402*(v-128)), cl(y0 - .344*(u-128) - .714*(v-128)),
+                              cl(y0 + 1.772*(u-128)), 255);
+        }
+        *w=cw; *h=ch; return camera_.data();
+    }
+    bool listDirs(const std::string& path, std::vector<std::string>& out) override {
+        out.clear();
+        DIR* d = opendir(path.empty() ? "/" : path.c_str());
+        if (!d) return false;
+        while (dirent* e = readdir(d)) {
+            if (!e->d_name[0] || (e->d_name[0]=='.' && (!e->d_name[1] || (e->d_name[1]=='.'&&!e->d_name[2])))) continue;
+            std::string full = path + (path.empty() || path.back()=='/' ? "" : "/") + e->d_name;
+            struct stat st{};
+            if (stat(full.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) out.push_back(e->d_name);
+        }
+        closedir(d);
+        std::sort(out.begin(), out.end());
+        return true;
+    }
+    void releaseCapture() override { std::vector<uint32_t>().swap(cap_); }
     void quit() override { quit_ = true; }
 
 private:
@@ -228,7 +295,11 @@ private:
         case XK_Prior: return VK_FT_PGUP; case XK_Next: return VK_FT_PGDN;
         case XK_Delete: return VK_FT_DELETE; case XK_Tab: return VK_FT_TAB;
         case XK_Return: return VK_FT_ENTER; case XK_F1: return VK_FT_F1; case XK_space: return VK_FT_SPACE;
-        default: return 0;
+        case XK_BackSpace: return VK_FT_BACKSPACE;
+        default:
+            // Printable ASCII punctuation is needed by the function editor.
+            if (k >= 0x20 && k <= 0x7e) return int(k);
+            return 0;
         }
     }
     void handle(const XEvent& xe) {
@@ -242,8 +313,13 @@ private:
         switch (xe.type) {
         case KeyPress: {
             e.kind = EV_KEY;
-            KeySym k = XLookupKeysym((XKeyEvent*)&xe.xkey, 0);
-            e.key = mapKey(k);
+            // XLookupString applies the Shift column, so '+' '*' '^' '(' are
+            // received as real ASCII instead of their unshifted keysym.
+            KeySym k = 0; char buf[8];
+            int n = XLookupString((XKeyEvent*)&xe.xkey, buf, sizeof(buf), &k, nullptr);
+            if (n > 0 && (unsigned char)buf[0] >= 0x20 && (unsigned char)buf[0] <= 0x7e)
+                e.key = (unsigned char)buf[0];
+            else e.key = mapKey(k);
             e.ctrl = (xe.xkey.state & ControlMask) != 0;
             e.shift = (xe.xkey.state & ShiftMask) != 0;
             e.alt = (xe.xkey.state & Mod1Mask) != 0;
@@ -281,7 +357,7 @@ private:
 
     Display* dpy_ = nullptr; int screen_ = 0; Window win_ = 0; GC gc_ = nullptr;
     XImage* img_ = nullptr; Atom wmDelete_ = 0;
-    std::vector<uint32_t> buf_; int w_ = 0, h_ = 0;
+    std::vector<uint32_t> buf_, cap_, camera_; int w_ = 0, h_ = 0;
     Window auxWin_ = 0; GC auxGC_ = nullptr; XImage* auxImg_ = nullptr;
     int auxWinX_ = 0, auxWinY_ = 0, grabX_ = 0, grabY_ = 0;
     std::vector<uint32_t> auxBuf_; int auxW_ = 0, auxH_ = 0;

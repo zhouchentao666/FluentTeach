@@ -274,6 +274,116 @@ public:
         a.close(k);
         return r == 0;
     }
+    const uint32_t* captureScreen(int* w, int* h) override {
+        HDC scr = GetDC(nullptr);
+        if (!scr) return nullptr;
+        int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+        if (sw <= 0 || sh <= 0) { ReleaseDC(nullptr, scr); return nullptr; }
+        HDC mem = CreateCompatibleDC(scr);
+        BITMAPINFO bi{};
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = sw; bi.bmiHeader.biHeight = -sh;
+        bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        HBITMAP dib = CreateDIBSection(scr, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        const uint32_t* out = nullptr;
+        if (dib && bits) {
+            HGDIOBJ old = SelectObject(mem, dib);
+            BitBlt(mem, 0, 0, sw, sh, scr, 0, 0, SRCCOPY | CAPTUREBLT);
+            SelectObject(mem, old);
+            cap_.assign(size_t(sw) * sh, 0);
+            const uint8_t* q = (const uint8_t*)bits;   // 32bpp BI_RGB = BGRA
+            for (size_t i = 0; i < cap_.size(); ++i)
+                cap_[i] = rgba(q[4*i+2], q[4*i+1], q[4*i], 255);
+            out = cap_.data(); *w = sw; *h = sh;
+            DeleteObject(dib);
+        }
+        DeleteDC(mem); ReleaseDC(nullptr, scr);
+        return out;
+    }
+    const uint32_t* captureCamera(int* w, int* h) override {
+        // VFW / avicap32 is part of Windows; loaded dynamically so the import
+        // table stays system-DLL-only. Grab a single DIB and decode the BMP.
+        *w = *h = 0;
+        static HMODULE av = LoadLibraryA("avicap32.dll");
+        if (!av) return nullptr;
+        typedef HWND (WINAPI* CapCreate)(LPCSTR, DWORD, int, int, int, int, HWND, int);
+        static CapCreate create = (CapCreate)GetProcAddress(av, "capCreateCaptureWindowA");
+        if (!create) return nullptr;
+        HWND cap = create("FT_CAM", WS_CHILD, 0, 0, 320, 240, hwnd_, 0);
+        if (!cap) return nullptr;
+        DWORD_PTR ok = 0;
+        // WM_CAP_DRIVER_CONNECT = WM_CAP_START + 10
+        SendMessageTimeout(cap, 0x400 + 10, 0, 0, SMTO_ABORTIFHUNG, 700, &ok);
+        if (!ok) { DestroyWindow(cap); return nullptr; }
+        // WM_CAP_SET_PREVIEWRATE / WM_CAP_GRAB_FRAME_NOPREVIEW
+        SendMessageTimeout(cap, 0x400 + 52, 66, 0, SMTO_ABORTIFHUNG, 300, &ok);
+        SendMessageTimeout(cap, 0x400 + 61, 0, 0, SMTO_ABORTIFHUNG, 700, &ok);
+        char tmp[MAX_PATH]{}; char path[MAX_PATH]{};
+        GetTempPathA(MAX_PATH, tmp); GetTempFileNameA(tmp, "ftc", 0, path);
+        // WM_CAP_FILE_SAVEDIB = WM_CAP_START + 25
+        SendMessageTimeout(cap, 0x400 + 25, 0, (LPARAM)path, SMTO_ABORTIFHUNG, 900, &ok);
+        SendMessageTimeout(cap, 0x400 + 11, 0, 0, SMTO_ABORTIFHUNG, 300, &ok);  // disconnect
+        DestroyWindow(cap);
+        if (!ok) { DeleteFileA(path); return nullptr; }
+        FILE* f = fopen(path, "rb"); if (!f) { DeleteFileA(path); return nullptr; }
+        uint8_t hdr[54]{}; if (fread(hdr,1,54,f)!=54 || hdr[0]!='B' || hdr[1]!='M') { fclose(f); DeleteFileA(path); return nullptr; }
+        int bw = int(hdr[18] | hdr[19]<<8 | hdr[20]<<16 | hdr[21]<<24);
+        int bh = int(hdr[22] | hdr[23]<<8 | hdr[24]<<16 | hdr[25]<<24);
+        int bpp = hdr[28] | hdr[29]<<8;
+        int off = int(hdr[10] | hdr[11]<<8 | hdr[12]<<16 | hdr[13]<<24);
+        bool flip = bh > 0; bh = bh < 0 ? -bh : bh;
+        if (bw<=0 || bh<=0 || bw>1920 || bh>1080 || (bpp!=24 && bpp!=32)) { fclose(f); DeleteFileA(path); return nullptr; }
+        int stride = ((bw*bpp+31)/32)*4;
+        std::vector<uint8_t> raw(size_t(stride)*bh);
+        fseek(f, off, SEEK_SET); fread(raw.data(),1,raw.size(),f); fclose(f); DeleteFileA(path);
+        camera_.assign(size_t(bw)*bh, 0);
+        for (int y=0;y<bh;++y) {
+            int sy = flip ? bh-1-y : y;
+            const uint8_t* row = raw.data()+size_t(sy)*stride;
+            for (int x=0;x<bw;++x) {
+                const uint8_t* q = row+x*(bpp/8);
+                camera_[size_t(y)*bw+x] = rgba(q[2],q[1],q[0],255);
+            }
+        }
+        *w=bw; *h=bh; return camera_.data();
+    }
+    bool listDirs(const std::string& path, std::vector<std::string>& out) override {
+        out.clear();
+        std::string q = path; if (q.empty()) return false;
+        if (q.back()!='\\' && q.back()!='/') q += "\\";
+        q += "*";
+        WIN32_FIND_DATAA fd{}; HANDLE h = FindFirstFileA(q.c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+            if (fd.cFileName[0]=='.' && (fd.cFileName[1]==0 || (fd.cFileName[1]=='.'&&fd.cFileName[2]==0))) continue;
+            out.push_back(fd.cFileName);
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+        std::sort(out.begin(), out.end());
+        return true;
+    }
+    void playNote(int semi) override {
+        // winmm MIDI: 0x007F3090 | note<<8 | channel  => Note On, vol 0x7f
+        static HMODULE mm = LoadLibraryA("winmm.dll");
+        if (!mm) return;
+        typedef MMRESULT (WINAPI* MOpen)(HMIDIOUT*, UINT, DWORD_PTR, DWORD_PTR, DWORD);
+        typedef MMRESULT (WINAPI* MShort)(HMIDIOUT, DWORD);
+        typedef MMRESULT (WINAPI* MClose)(HMIDIOUT);
+        static MOpen op = (MOpen)GetProcAddress(mm, "midiOutOpen");
+        static MShort sh = (MShort)GetProcAddress(mm, "midiOutShortMsg");
+        static MClose cl = (MClose)GetProcAddress(mm, "midiOutClose");
+        if (op && sh && cl) {
+            HMIDIOUT h = nullptr;
+            if (op(&h, 0, 0, 0, 0) == 0) {
+                sh(h, 0x004F3090u | (uint32_t(60+semi)<<8));  // short piano-ish note
+                cl(h);
+            }
+        }
+    }
+    void releaseCapture() override { std::vector<uint32_t>().swap(cap_); }
     void quit() override { quit_ = true; PostQuitMessage(0); }
 
 private:
@@ -296,6 +406,34 @@ private:
             ReleaseDC(nullptr, screen);
         }
     }
+    // Windows delays/gesture-filters touch input unless the window is
+    // explicitly registered for fine touch. TWF_WANTPALM also stops the OS
+    // from suppressing large (palm) contacts, which the palm eraser needs.
+    typedef BOOL (WINAPI* RegisterTouchFn)(HWND, ULONG);
+    void registerTouch() {
+        if (!hwnd_) return;
+        static HMODULE u = LoadLibraryA("user32.dll");
+        static RegisterTouchFn fn = u ? (RegisterTouchFn)GetProcAddress(u, "RegisterTouchWindow") : nullptr;
+        if (fn) fn(hwnd_, 0x1 /*TWF_FINETOUCH*/ | 0x2 /*TWF_WANTPALM*/);
+    }
+    struct FTTouchInfo {
+        POINTER_INFO pi;
+        UINT32 touchFlags, touchMask;
+        RECT rcContact;
+    };
+    typedef BOOL (WINAPI* GetTouchInfoFn)(UINT32, FTTouchInfo*);
+    float touchContact(UINT32 pid) {
+        static HMODULE u = LoadLibraryA("user32.dll");
+        static GetTouchInfoFn fn = u ? (GetTouchInfoFn)GetProcAddress(u, "GetPointerTouchInfo") : nullptr;
+        if (!fn) return 0.f;
+        FTTouchInfo ti{}; if (!fn(pid, &ti)) return 0.f;
+        float d = float(std::max(ti.rcContact.right - ti.rcContact.left,
+                                 ti.rcContact.bottom - ti.rcContact.top));
+        HDC dc = GetDC(nullptr); int dpi = dc ? GetDeviceCaps(dc, LOGPIXELSX) : 96;
+        if (dc) ReleaseDC(nullptr, dc);
+        return d * 96.f / float(dpi > 0 ? dpi : 96);
+    }
+
     void createWindow(bool layered) {
         if (hwnd_) { DestroyWindow(hwnd_); hwnd_ = nullptr; }
         int x = 80, y = 60, w = w_, h = h_;
@@ -315,6 +453,7 @@ private:
         if (layered) ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
         else ShowWindow(hwnd_, SW_SHOW);
         if (layered_) alloc(w, h); else if (w != w_ || h != h_) alloc(w, h);
+        registerTouch();
     }
     void push(Event e) {
         e.t = now();
@@ -334,6 +473,7 @@ private:
         case VK_PRIOR: return VK_FT_PGUP; case VK_NEXT: return VK_FT_PGDN;
         case VK_DELETE: return VK_FT_DELETE; case VK_TAB: return VK_FT_TAB;
         case VK_RETURN: return VK_FT_ENTER; case VK_F1: return VK_FT_F1; case VK_SPACE: return VK_FT_SPACE;
+        case VK_BACK: return VK_FT_BACKSPACE;
         default: return 0;
         }
     }
@@ -363,6 +503,13 @@ private:
             e.kind = EV_KEY; e.key = self->mapKey(wp);
             e.ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             e.shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            if (e.shift && wp >= '0' && wp <= '9') e.kind = EV_NONE;  // WM_CHAR handles it
+            break;
+        }
+        case WM_CHAR: {
+            int c = int(wp);
+            if (c >= 0x20 && c <= 0x7e && !((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')))
+                { e.kind = EV_KEY; e.key = c; }
             break;
         }
         case WM_POINTERDOWN: case WM_POINTERUP: case WM_POINTERUPDATE: {
@@ -391,7 +538,7 @@ private:
         bool legacyMouse = msg == WM_MOUSEMOVE || msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP ||
                            msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP || msg == WM_MBUTTONDOWN ||
                            msg == WM_MBUTTONUP;
-        if (legacyMouse && self->now() - self->lastPointerT_ < .05) return 0;
+        if (legacyMouse && self->now() - self->lastPointerT_ < .018) return 0;
         Event e; e.kind = EV_NONE;
         switch (msg) {
         case WM_CLOSE: self->quit(); return 0;
@@ -421,6 +568,15 @@ private:
             e.ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             e.shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
             e.alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+            if (e.shift && wp >= '0' && wp <= '9') e.kind = EV_NONE;  // WM_CHAR handles it
+            break;
+        }
+        case WM_CHAR: {
+            // Only punctuation: letters/digits already arrive via WM_KEYDOWN.
+            int c = int(wp);
+            if (c >= 0x20 && c <= 0x7e && !((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9'))) {
+                e.kind = EV_KEY; e.key = c;
+            }
             break;
         }
         case WM_POINTERDOWN: case WM_POINTERUP: case WM_POINTERUPDATE: {
@@ -434,8 +590,11 @@ private:
                 POINT sp = pi.ptPixelLocation; e.sx = sp.x; e.sy = sp.y;
                 POINT pt = sp; ScreenToClient(hwnd, &pt);
                 e.x = pt.x; e.y = pt.y; e.pid = int(pid);
+                e.ptype = pi.pointerType == PT_TOUCH ? 1 : pi.pointerType == PT_PEN ? 2 : 0;
                 if (pi.pointerType == PT_PEN) {
                     POINTER_PEN_INFO ppi{}; if (GetPointerPenInfo(pid, &ppi)) e.pressure = ppi.pressure / 1024.f;
+                } else if (pi.pointerType == PT_TOUCH) {
+                    e.contact = self->touchContact(pid);
                 }
                 if (msg == WM_POINTERDOWN) { e.kind = EV_DOWN; e.button = 0; }
                 else if (msg == WM_POINTERUP) { e.kind = EV_UP; e.button = 0; }
@@ -454,7 +613,7 @@ private:
     bool auxClass_ = false;
     std::vector<uint32_t> auxBuf_; int auxW_ = 0, auxH_ = 0; BITMAPINFO auxBmi_{};
     int auxWinX_ = 0, auxWinY_ = 0, grabX_ = 0, grabY_ = 0;
-    std::vector<uint32_t> buf_; int w_ = 0, h_ = 0;
+    std::vector<uint32_t> buf_, cap_, camera_; int w_ = 0, h_ = 0;
     bool layered_ = false, full_ = false, topmost_ = false, click_ = false, passthrough_ = false, quit_ = false;
     PptLink link_;
     bool wantAlign_ = false; int wantX_ = 0, wantY_ = 0, wantW_ = 0, wantH_ = 0;

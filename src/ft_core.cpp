@@ -296,6 +296,26 @@ int Painter::textW(const char* s, const Font& f, float scale) const {
     int px = std::max(6, int(std::lround(f.px * scale)));
     return sysText(s, px).w;
 }
+void Painter::blitScaled(const uint32_t* src, int sw, int sh, float dx, float dy,
+                         float dw, float dh, float zoom) {
+    if (!src || sw <= 0 || sh <= 0) return;
+    // Zoom about the centre of the destination rectangle, then clip the rest.
+    float cx = dx + dw*.5f, cy = dy + dh*.5f;
+    float zw = dw*zoom, zh = dh*zoom;
+    float x0 = cx-zw*.5f, y0 = cy-zh*.5f;
+    int ix0 = std::max(0, int(std::floor(x0))), iy0 = std::max(0, int(std::floor(y0)));
+    int ix1 = std::min(w_, int(std::ceil(x0+zw))), iy1 = std::min(h_, int(std::ceil(y0+zh)));
+    for (int y = iy0; y < iy1; ++y) {
+        int sy = int((y - y0) / zh * sh);
+        if (sy < 0 || sy >= sh) continue;
+        for (int x = ix0; x < ix1; ++x) {
+            int sx = int((x - x0) / zw * sw);
+            if (sx < 0 || sx >= sw) continue;
+            uint32_t c = src[size_t(sy)*sw + sx];
+            blend(x, y, c, uint8_t(A(c)));
+        }
+    }
+}
 void Painter::blurInto(Painter& dst, int radius) const {
     int s = std::max(2, radius);
     for (int by = 0; by < h_; by += s) for (int bx = 0; bx < w_; bx += s) {

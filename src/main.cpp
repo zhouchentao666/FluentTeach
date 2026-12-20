@@ -22,6 +22,8 @@ int main(int argc, char** argv) {
     {
         ft::App app;
         app.init(p, cfg.w, cfg.h);
+        for (int i = 1; i < argc; ++i)
+            if (!strcmp(argv[i], "--selftest-touch")) { app.touchSelfTest(); return 0; }
         double last = p->now();
         for (;;) {
             ft::Event e;

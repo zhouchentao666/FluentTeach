@@ -1,5 +1,8 @@
 #include "ft_app.h"
 #include <cstdio>
+#ifdef __linux__
+#include <malloc.h>
+#endif
 #include <sstream>
 #include <fstream>
 #include <cstdlib>
@@ -114,7 +117,7 @@ void App::pollPpt() {
 void App::setTool(Tool t) {
     if (t >= T_UNDO && t <= T_SETTINGS && t != T_FREEZE) { doAction(H_TOOL + t, t); return; }
     tool_ = t; more_ = false; dirty_ = true;
-    if (t == T_FREEZE) { frozen_ = !frozen_; toast(frozen_ ? T("已冻结屏幕", "Screen frozen") : T("已解冻", "Unfrozen")); }
+    if (t == T_FREEZE) toggleFreeze();
 }
 
 // ------------------ scene composition ------------------
@@ -209,10 +212,17 @@ void App::drawStroke(Painter& p, const Stroke& s, bool preview) {
     }
     if (preview && s.tool == T_LASER) { /* transient, handled separately */ }
 }
-void App::rebuildScene() {
+void App::buildSceneNow() {
     bool overlay = (mode_ != M_BOARD);
-    scene_.clear(overlay ? rgba(0,0,0,0) : theme(rgba(0x1a,0x1d,0x23), rgba(0xf7,0xf9,0xfd)));
-    drawSceneBackground(scene_);
+    // FREEZE: the captured desktop becomes the (static) scene background. The
+    // overlay then owns the whole screen, so nothing behind can change; ink
+    // is still composited on top => you can annotate a frozen screen.
+    if (frozen_ && frozenFrame_.size() == size_t(W_)*H_) {
+        memcpy(sceneBuf_.data(), frozenFrame_.data(), size_t(W_)*H_*4);
+    } else {
+        scene_.clear(overlay ? rgba(0,0,0,0) : theme(rgba(0x1a,0x1d,0x23), rgba(0xf7,0xf9,0xfd)));
+        drawSceneBackground(scene_);
+    }
     scene_.setMaxBlend(true);
     int sc = sceneOf(mode_);
     for (const Stroke& s : strokes_) if (s.page == page_ && s.scene == sc) drawStroke(scene_, s);
@@ -220,11 +230,11 @@ void App::rebuildScene() {
     scene_.setMaxBlend(false);
     dirty_ = true;
 }
+void App::rebuildScene() { markSceneDirty(); }
 
 // ------------------ ink input ------------------
 void App::beginPoint(float x, float y, float pressure, int pid) {
     lastInput_ = t_;
-    if (frozen_) return;
     if (tool_ == T_SELECT) return;   // canvas pan handled in onEvent, no sticky state
     if (tool_ == T_ERASE) {
         if (eraseMode_ == 0) {
@@ -247,7 +257,7 @@ void App::beginPoint(float x, float y, float pressure, int pid) {
 }
 void App::movePoint(float x, float y, float pressure) {
     lastInput_ = t_;
-    if (frozen_) return;
+    // Freezing only pins the BACKGROUND; annotation must keep working.
     if (areaErase_) { areaX1_ = x; areaY1_ = y; dirty_ = true; return; }
     if (panning_) {
         panX_ -= (x - downX_) / zoom_; panY_ -= (y - downY_) / zoom_;
@@ -354,40 +364,59 @@ int App::strokeIndexAt(float x, float y) {
 // NORMAL ERASER: unlike the stroke eraser (which deletes the whole stroke),
 // this cuts only the part of the ink covered by the eraser disc and keeps the
 // remaining segments as separate strokes -- the way a physical eraser works.
-void App::normalEraseAt(float x, float y) {
+void App::normalEraseAt(float x, float y, float radOverride) {
     float ex = wx(x), ey = wy(y);
     if (mode_ != M_BOARD) { ex = x; ey = y; }
     static const float kEraseRad[] = { 8.f, 18.f, 34.f };
-    float rad = kEraseRad[eraseSize_] / (mode_ == M_BOARD ? zoom_ : 1.f);
+    float rad = (radOverride > 0 ? radOverride : kEraseRad[eraseSize_]) /
+                (mode_ == M_BOARD ? zoom_ : 1.f);
     int sc = sceneOf(mode_);
+    // Pass 1: cheap bbox reject. If the eraser disc misses every stroke's
+    // bounding box, return WITHOUT copying the stroke table or redrawing.
+    // This is the common case while the pointer travels over empty screen,
+    // and was the main source of "rubber is laggy".
+    auto bboxHit = [&](const Stroke& s) {
+        float mnx=1e9f,mxx=-1e9f,mny=1e9f,mxy=-1e9f;
+        for (const InkPoint& q : s.pts) {
+            mnx=std::min(mnx,q.x); mxx=std::max(mxx,q.x);
+            mny=std::min(mny,q.y); mxy=std::max(mxy,q.y);
+        }
+        float pad = rad + s.width*.5f;
+        return mxx+pad >= ex && mnx-pad <= ex && mxy+pad >= ey && mny-pad <= ey;
+    };
+    bool maybe = false;
+    for (const Stroke& s : strokes_) {
+        if (s.page!=page_ || s.scene!=sc || s.shape>=0 || s.pts.size()<2) continue;
+        if (bboxHit(s)) { maybe = true; break; }
+    }
+    if (!maybe) return;
+    // Pass 2: split only candidate strokes; build the replacement table once.
     std::vector<Stroke> out;
+    out.reserve(strokes_.size() + 4);
     bool changed = false;
     for (const Stroke& s : strokes_) {
-        if (s.page != page_ || s.scene != sc || s.shape >= 0 || s.pts.size() < 2) { out.push_back(s); continue; }
+        if (s.page!=page_ || s.scene!=sc || s.shape>=0 || s.pts.size()<2) { out.push_back(s); continue; }
+        if (!bboxHit(s)) { out.push_back(s); continue; }
         std::vector<InkPoint> seg;
+        int pieces = 0;
         auto flush = [&]() {
-            if (seg.size() >= 2) { Stroke n = s; n.pts = seg; out.push_back(n); }
+            if (seg.size() >= 2) { Stroke n = s; n.pts = seg; out.push_back(n); ++pieces; }
             seg.clear();
         };
         for (size_t k = 0; k < s.pts.size(); ++k) {
             const InkPoint& q = s.pts[k];
             bool cut = (q.x-ex)*(q.x-ex) + (q.y-ey)*(q.y-ey) < rad*rad;
             if (!cut && k > 0) cut = distToSeg(ex, ey, s.pts[k-1].x, s.pts[k-1].y, q.x, q.y) < rad;
-            if (cut) flush();
-            else seg.push_back(q);
+            if (cut) flush(); else seg.push_back(q);
         }
         flush();
-        if (out.size() > strokes_.size()) changed = true;   // at least one split happened
+        if (pieces != 1) changed = true;
     }
-    // 'changed' above is only a hint; compare properly by counting split pieces.
-    {
-        size_t before = 0, after = 0;
-        for (const Stroke& s : strokes_) if (s.page == page_ && s.scene == sc) ++before;
-        for (const Stroke& s : out)     if (s.page == page_ && s.scene == sc) ++after;
-        changed = (before != after);
-    }
-    if (changed) { strokes_.swap(out); redo_.clear(); selected_.clear(); rebuildScene(); }
+    if (!changed) return;
+    strokes_.swap(out); redo_.clear(); selected_.clear();
+    rebuildScene();
 }
+
 void App::eraseAt(float x, float y) {
     float ex = wx(x), ey = wy(y);
     if (mode_ != M_BOARD) { ex = x; ey = y; }
@@ -501,9 +530,25 @@ void App::open(const char* path) {
     std::istringstream in(txt); std::string line;
     if (!std::getline(in, line) || line != "FT1") { toast(T("文件格式不支持", "Unsupported format")); return; }
     strokes_.clear();
+    // Parse the human-readable header by key so page count / appearance round-trip.
+    {
+        std::istringstream hs(txt); std::string h1, h2;
+        std::getline(hs, h1); std::getline(hs, h2);
+        auto grab = [&](const char* key, int def) {
+            size_t k = h2.find(key);
+            if (k == std::string::npos) return def;
+            return atoi(h2.c_str() + k + strlen(key));
+        };
+        int p = grab("page", 0), n = grab("pages", pageCount_);
+        pageCount_ = std::max(1, n);
+        page_ = clampf(float(p), 0.f, float(pageCount_-1));
+        dark_ = grab("dark", dark_ ? 1 : 0) != 0;
+        bgStyle_ = grab("bg", bgStyle_);
+        bgColor_ = grab("bgc", bgColor_);
+    }
     while (std::getline(in, line)) {
         std::istringstream ls(line); std::string tag; ls >> tag;
-        if (tag == "page") { int p,n,d,b,bc,dk; float sc; ls >> p >> n >> d >> b >> bc >> dk >> sc; }
+        if (tag == "page") { /* header parsed above by key=value scan */ }
         else if (tag == "S") {
             Stroke s; size_t n = 0; int a = 255;
             ls >> s.tool >> std::dec >> s.color >> a >> s.width >> s.page >> s.shape >> n;
@@ -516,12 +561,22 @@ void App::open(const char* path) {
             strokes_.push_back(s);
         }
     }
-    rebuildScene(); toast(T("已载入墨迹", "Ink loaded"));
+    redo_.clear(); selected_.clear();
+    buildSceneNow(); sceneDirty_ = false;   // immediate visual feedback, no stale frame
+    dirty_ = true;
+    char msg[64]; snprintf(msg, sizeof(msg), T("已载入 %d 笔","Loaded %d strokes"), int(strokes_.size()));
+    toast(msg);
 }
 void App::exportPNG() {
-    std::string p = homeDir() + "/FluentTeach-export.png";
-    if (writePNG(p, sceneBuf_.data(), W_, H_)) toast(T("已导出 PNG", "PNG exported"));
-    else toast(T("导出失败", "Export failed"));
+    if (sceneDirty_) { buildSceneNow(); sceneDirty_ = false; }   // never export a stale frame
+    std::string dir = exportDir_.empty() ? homeDir() : exportDir_;
+    std::string p = dir + "/FluentTeach-export.png";
+    if (writePNG(p, sceneBuf_.data(), W_, H_)) {
+        // Say WHERE the file went (the old toast only said "exported", which
+        // left users hunting for it) and keep the toast inside the screen.
+        std::string msg = T("PNG 已保存到 ", "PNG saved to "); msg += p;
+        toast(msg.c_str());
+    } else toast(T("导出失败", "Export failed"));
 }
 
 
@@ -605,11 +660,69 @@ void App::applyResize(float mx, float my) {
     }
     redo_.clear(); rebuildScene(); dirty_ = true;
 }
+// ---------------- screen freeze ----------------
+void App::captureFreezeFrame() {
+    int cw = 0, ch = 0;
+    const uint32_t* px = plat_->captureScreen(&cw, &ch);
+    frozenFrame_.clear();
+    if (px && cw > 0 && ch > 0) {
+        frozenFrame_.assign(size_t(W_)*H_, rgba(0x12,0x14,0x1a,255));
+        // Nearest-neighbour fit for multi-monitor / DPI differences.
+        for (int y = 0; y < H_; ++y) {
+            int sy = std::min(ch-1, int(y * float(ch) / H_));
+            for (int x = 0; x < W_; ++x) {
+                int sx = std::min(cw-1, int(x * float(cw) / W_));
+                frozenFrame_[size_t(y)*W_ + x] = px[size_t(sy)*cw + sx];
+            }
+        }
+    }
+    plat_->releaseCapture();
+#ifdef __linux__
+    malloc_trim(0);
+#endif
+    rebuildScene(); dirty_ = true;
+}
+void App::toggleFreeze() {
+    frozen_ = !frozen_;
+    more_ = false; popover_ = 0;
+    if (frozen_) {
+        // Kill the menu's exit spring immediately and capture on the NEXT
+        // frame, so the frozen picture contains only the real desktop, not
+        // a half-faded copy of our own UI.
+        springMore_.x = springMore_.v = 0.f;
+        freezePending_ = true; freezeDelay_ = 2;
+        toast(T("已冻结屏幕 · 仍可批注","Screen frozen · annotate freely"));
+    } else {
+        freezePending_ = false; freezeDelay_ = 0;
+        std::vector<uint32_t>().swap(frozenFrame_);
+#ifdef __linux__
+        malloc_trim(0);
+#endif
+        toast(T("已解冻","Unfrozen"));
+        rebuildScene();
+    }
+    dirty_ = true;
+}
+
+uint32_t App::accentTint(uint32_t base, float mix) const {
+    uint32_t a = g_accent;
+    auto lerp = [](int u, int v, float t) { return uint8_t(u + (v-u)*t); };
+    return rgba(lerp(R(base),R(a),mix), lerp(G(base),G(a),mix),
+                lerp(B(base),B(a),mix), A(base));
+}
 // ---------------- settings persistence ----------------
 // Small ASCII key=value file: no dependency, human-editable, and written only
 // when the serialized config actually changes (debounced in frame()).
 static std::string cfgPath() { return homeDir() + "/FluentTeach.cfg"; }
 
+std::string App::rollPickedString() const {
+    std::string r; char b[16];
+    for (size_t i = 0; i < rollHistory_.size(); ++i) {
+        snprintf(b, sizeof(b), "%d", rollHistory_[i]);
+        if (i) r += ','; r += b;
+    }
+    return r;
+}
 std::string App::configString() const {
     char buf[2048];
     snprintf(buf, sizeof(buf),
@@ -620,14 +733,17 @@ std::string App::configString() const {
         "topmost=%d\nclickThrough=%d\nlang=%d\nautostart=%d\n"
         "eraseMode=%d\neraseSize=%d\nselectMode=%d\nshape=%d\ntool=%d\n"
         "toolbarX=%.2f\ntoolbarY=%.2f\n"
-        "timerMode=%d\ntimerDuration=%.2f\nspinH=%d\nspinM=%d\nspinS=%d\n",
+        "timerMode=%d\ntimerDuration=%.2f\nspinH=%d\nspinM=%d\nspinS=%d\n"
+        "rollMax=%d\nrollPicked=%s\nexportDir=%s\n",
         dark_?1:0, uiScale_, opacity_, dock_, accentIdx_,
         penColor_, width_, bgStyle_, bgColor_,
         smartDraw_?1:0, palmErase_?1:0, penSpeedErase_?1:0, pressure_?1:0,
         topmost_?1:0, clickThrough_?1:0, int(g_lang), autostart_?1:0,
         eraseMode_, eraseSize_, selectMode_, int(shape_), int(tool_),
         toolbarX_, toolbarY_,
-        timerMode_, timerDuration_, spinH_, spinM_, spinS_);
+        timerMode_, timerDuration_, spinH_, spinM_, spinS_,
+        rollMax_, rollPickedString().c_str(),
+        (exportDir_.empty() ? homeDir() : exportDir_).c_str());
     return buf;
 }
 void App::saveConfig() {
@@ -677,6 +793,16 @@ void App::loadConfig() {
         else if (k=="selectMode") { setI(v,&i); selectMode_=clampf(i,0,2); }
         else if (k=="shape") { setI(v,&i); shape_=ShapeKind(clampf(i,0,4)); }
         else if (k=="tool") { setI(v,&i); if (i>=0 && i<T_COUNT) tool_=Tool(i); }
+        else if (k=="rollMax") { setI(v,&i); rollMax_=clampf(i,10,60); }
+        else if (k=="rollPicked") {
+            rollHistory_.clear();
+            std::string csv(v); size_t p0=0;
+            while(p0<csv.size()){ size_t p1=csv.find(',',p0); if(p1==std::string::npos)p1=csv.size();
+                int n=atoi(csv.substr(p0,p1-p0).c_str());
+                if(n>=1&&n<=60) rollHistory_.push_back(n);
+                p0=p1+1; }
+        }
+        else if (k=="exportDir") { exportDir_=v; if(!exportDir_.empty() && exportDir_.back()=='\r') exportDir_.pop_back(); }
         else if (k=="toolbarX") { setF(v,&fl); toolbarX_=fl; }
         else if (k=="toolbarY") { setF(v,&fl); toolbarY_=fl; }
         else if (k=="timerMode") { setI(v,&i); timerMode_=clampf(i,0,2); }

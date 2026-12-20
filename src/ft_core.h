@@ -87,6 +87,8 @@ public:
     void grid(int x, int y, int w, int h, int step, uint32_t c);
     int  text(float x, float y, const char* s, uint32_t c, const Font& f = kFontSmall, float scale = 1.f);
     int  textW(const char* s, const Font& f = kFontSmall, float scale = 1.f) const;
+    void blitScaled(const uint32_t* src, int sw, int sh, float dx, float dy,
+                    float dw, float dh, float zoom = 1.f);   // nearest-neighbour, clip-aware
     void blurInto(Painter& dst, int radius) const; // cheap downsampled box blur
     void setMaxBlend(bool on) { maxBlend_ = on; }  // ink accumulation: max coverage, no self-darkening
     // Clip ALL primitives (including text) to a rectangle; used by the
@@ -104,7 +106,7 @@ private:
 // ---------- Unified input events ----------
 enum EvKind { EV_NONE = 0, EV_QUIT, EV_RESIZE, EV_DOWN, EV_MOVE, EV_UP, EV_KEY, EV_WHEEL, EV_TICK, EV_AUXCLOSE };
 enum { VK_FT_ESC = 1, VK_FT_LEFT, VK_FT_RIGHT, VK_FT_UP, VK_FT_DOWN, VK_FT_PGUP, VK_FT_PGDN,
-       VK_FT_DELETE, VK_FT_TAB, VK_FT_ENTER, VK_FT_F1, VK_FT_SPACE };
+       VK_FT_DELETE, VK_FT_TAB, VK_FT_ENTER, VK_FT_F1, VK_FT_SPACE, VK_FT_BACKSPACE };
 struct Event {
     int kind = EV_NONE;
     int x = 0, y = 0;            // client coords
@@ -112,6 +114,8 @@ struct Event {
     int button = 0;              // 0 left, 1 right, 2 middle
     int pid = 0;                 // pointer id for multi-touch
     float pressure = 0.f;        // 0 = unknown -> velocity model
+    float contact = 0.f;         // touch contact diameter in logical px (0 = n/a)
+    int ptype = 0;               // 0 mouse/unknown, 1 touch, 2 pen
     int key = 0;                 // ascii for letters/digits, or VK_FT_*
     bool ctrl = false, shift = false, alt = false;
     float wheel = 0.f;
@@ -170,6 +174,17 @@ public:
     virtual bool auxWindow(bool on, int w, int h) { (void)on; (void)w; (void)h; return false; }
     virtual uint32_t* auxFramebuffer(int* w, int* h) { *w = *h = 0; return nullptr; }
     virtual void auxPresent() {}
+    // Capture the real desktop into an RGBA buffer owned by the platform.
+    // Used by the local Screenshot / lesson-recording tools (no server).
+    virtual const uint32_t* captureScreen(int* w, int* h) { *w = *h = 0; return nullptr; }
+    virtual void releaseCapture() {}
+    // Grab ONE frame from the local camera (video presenter tool). Returns
+    // nullptr when no device is available; never needs a network connection.
+    virtual const uint32_t* captureCamera(int* w, int* h) { *w = *h = 0; return nullptr; }
+    // Best-effort local note sound (piano tool); silent when no audio device.
+    virtual void playNote(int semitone) { (void)semitone; }
+    // Enumerate immediate SUBDIRECTORIES (names only) for the local folder picker.
+    virtual bool listDirs(const std::string& path, std::vector<std::string>& out) { (void)path; out.clear(); return false; }
     virtual void openUrl(const char* url) = 0;
     virtual void quit() = 0;
 };

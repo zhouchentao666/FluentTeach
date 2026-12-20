@@ -39,8 +39,31 @@ enum HitId {
     H_TIMER_PRESET, H_TOGGLE_AUTOSTART, H_SELECT_MODE,
     // context toolbar shown when strokes are selected (Seewo-style)
     H_SEL_MOVE, H_SEL_CLONE, H_SEL_RESIZE, H_SEL_COLOR, H_SEL_DELETE,
-    H_SEL_COLOR_PICK, H_SEL_HANDLE
+    H_SEL_COLOR_PICK, H_SEL_HANDLE,
+    // Teaching toolbox (local-only tools; anything needing a server / phone
+    // connection is deliberately absent, not shown and not implemented)
+    H_TOOLBOX_OPEN, H_TOOLBOX_CLOSE, H_TOOLBOX_DRAG, H_TOOL_PICK,
+    H_TOOL_CLOSE, H_TOOL_ITEM, H_TOOL_MINI_DRAG, H_TOOL_CARD_DRAG,
+    H_EXPORT_DIR_EDIT, H_EXPORT_DIR_DEFAULT, H_EXPORT_DIR_PICK,
+    H_DIR_UP, H_DIR_ITEM, H_DIR_SELECT, H_DIR_CANCEL, H_DIR_PAGE, H_DIR_BG
 };
+// Tool set mirrors ParkerEasiNote's offline toolbox (6 groups of classroom /
+// subject / creation tools). Anything needing a server, an account, a phone,
+// a cloud model or an external website is deliberately absent.
+enum TeachTool {
+    TK_NONE = 0,
+    TK_TIMER, TK_MINIBOARD, TK_ROLLCALL, TK_CAMERA,          // 课堂
+    TK_HANZI, TK_PINYIN, TK_POEM,                            // 语文
+    TK_GEOMETRY, TK_FUNCTION, TK_FORMULA,                    // 数学
+    TK_CHEMISTRY, TK_PLANETS,                                // 理科
+    TK_MINDMAP, TK_PIANO,                                    // 创作
+    TK_COUNT
+};
+struct MindNode { float x = 0, y = 0; int parent = -1; char text[20] = ""; };
+// Compiled expression for the multi-curve function tool (RPN, no exceptions).
+struct FuncToken { int op = 0; double val = 0; };
+struct FuncCurve { char expr[64] = ""; std::vector<FuncToken> rpn; bool on = true; uint32_t color = 0; };
+struct TouchPt { int pid = 0; float x = 0, y = 0; };
 struct Hit { FRect r; int id; int value; };
 
 struct Spring { float v = 0.f, x = 0.f;
@@ -57,6 +80,7 @@ public:
     bool needsRender() const;
     void render();
     void resize(int w, int h);
+    void touchSelfTest();       // --selftest-touch: gesture / palm regression
 
 private:
     // ---- core ----
@@ -90,8 +114,14 @@ private:
     float opacity_ = .94f;
     int bgStyle_ = 0;              // 0 dots, 1 grid, 2 plain
     int bgColor_ = 0;
-    bool smartDraw_ = true, palmErase_ = false, penSpeedErase_ = false, pressure_ = true;
+    bool smartDraw_ = true, palmErase_ = true, penSpeedErase_ = false, pressure_ = true;
     bool topmost_ = true, clickThrough_ = false, frozen_ = false;
+    std::vector<uint32_t> frozenFrame_;   // real captured desktop, held while frozen
+    void toggleFreeze();
+    bool freezePending_ = false;   // capture AFTER the clean frame has been presented
+    int freezeDelay_ = 0;
+    void captureFreezeFrame();
+    uint32_t accentTint(uint32_t base, float mix) const;  // theme-colour-aware tool palette
     bool autostart_ = false;
     int page_ = 0, pageCount_ = 3;
     int langListSel_ = 0;
@@ -134,7 +164,16 @@ private:
     // Select tool sub-modes (double-click the Select button):
     // 0 operate the app behind (whiteboard: n/a), 1 move ink, 2 select ink
     int selectMode_ = 0;
-    int movingStroke_ = -1; float moveLastX_ = 0, moveLastY_ = 0;
+    bool movingAll_ = false; float moveAllLastX_ = 0, moveAllLastY_ = 0;
+    // Coalesce full-scene rebuilds: batched input events must not each redraw
+    // every stroke. One rebuild per presented frame.
+    bool sceneDirty_ = false;
+    void markSceneDirty() { sceneDirty_ = true; dirty_ = true; }
+    void buildSceneNow();
+    // Normal-eraser drag: show the ball only while sliding, and throttle the
+    // expensive cut pass by travelled distance (interpolating the skipped gap).
+    bool eraserSliding_ = false, eraserHasLast_ = false;
+    float eraserLastX_ = 0, eraserLastY_ = 0;
     bool selectRect_ = false; float selX0_=0, selY0_=0, selX1_=0, selY1_=0;
     std::vector<int> selected_;
     bool movingSelection_ = false; float selLastX_ = 0, selLastY_ = 0;
@@ -145,6 +184,94 @@ private:
     int eraseSize_ = 1;            // 0 small, 1 medium, 2 large
     bool areaErase_ = false; float areaX0_ = 0, areaY0_ = 0, areaX1_ = 0, areaY1_ = 0;
 
+    // ---- teaching toolbox (offline tools only) ----
+    bool toolbox_ = false;
+    float toolboxX_ = -1.f, toolboxY_ = -1.f;
+    int activeTool_ = TK_NONE, toolboxTab_ = 0;
+    float miniX_ = -1.f, miniY_ = -1.f;                  // 板中板
+    int hzIdx_ = 0, pinyinIdx_ = 0, poemIdx_ = 0, geometryIdx_ = 0;
+    int funcIdx_ = 0, formulaIdx_ = 0, chemIdx_ = 0, planetIdx_ = 0;
+    float funcParam_ = 1.f, planetSpin_ = 0.f;
+    // 随机点学号（不重复抽取）
+    int rollIdx_ = 0; bool rolling_ = false; double rollNext_ = 0;
+    int rollMax_ = 40; std::vector<int> rollPool_, rollHistory_;
+    std::string exportDir_;                       // PNG export folder (Settings)
+    bool settingsEditing_ = false;                // typing into the export-path field
+    char settingsInput_[160] = "";
+    bool dirPicker_ = false; std::string dirBrowse_;
+    std::vector<std::string> dirEntries_; int dirOff_ = 0;
+    // 视频展台（本机摄像头；无设备时退回桌面画面供演示）
+    bool camFrozen_ = false; float camZoom_ = 1.f;
+    std::vector<uint32_t> camFrame_; int camW_ = 0, camH_ = 0;
+    bool camDesktopFallback_ = false;
+    std::vector<std::vector<uint32_t> > camAlbum_;
+    int camAlbumSel_ = -1, camAlbumOff_ = 0, camBurst_ = 0; double camBurstNext_ = 0;
+    // 函数：自定义表达式、多条曲线、视图缩放
+    std::vector<FuncCurve> funcCurves_; int funcSel_ = 0;
+    float funcZoom_ = 1.f;
+    bool funcEditing_ = false, funcError_ = false, funcPanel_ = false;
+    // Function plot view: touch pan + two-finger pinch (independent of the
+    // whiteboard gesture state, which only applies to the full-screen board).
+    float funcPanX_ = 0.f, funcPanY_ = 0.f;
+    std::vector<TouchPt> funcTouches_;
+    bool funcGesture_ = false, funcPanning_ = false;
+    float funcGCx_=0, funcGCy_=0, funcGDist_=1, funcGZoom_=1, funcGPanX_=0, funcGPanY_=0;
+    float funcLastX_=0, funcLastY_=0; int funcPanPid_=0;
+    float toolCardX_ = -1.f, toolCardY_ = -1.f;
+    bool draggingToolCard_ = false, draggingToolPanel_ = false;
+    // Mini-board ink is OWNED BY THE FLOATING CARD (local coordinates), so
+    // dragging the card carries its ink and never leaks into desktop ink.
+    std::vector<Stroke> miniInk_; Stroke mini_; bool miniDrawing_ = false;
+    // Multi-touch (whiteboard): two-finger pan / pinch and palm eraser.
+    std::vector<TouchPt> touches_;
+    bool gesture_ = false, palmActive_ = false;
+    float gCx_ = 0, gCy_ = 0, gDist_ = 1, gPanX_ = 0, gPanY_ = 0, gZoom_ = 1;
+    float palmRad_ = 24, palmLastX_ = 0, palmLastY_ = 0;
+    float toolPanelX_ = -1.f, toolPanelY_ = -1.f;
+    char funcInput_[80] = "";
+    // 思维导图
+    std::vector<MindNode> mindNodes_; int mindSel_ = 0, mindSeq_ = 0;
+    bool draggingMind_ = false;
+    // 钢琴
+    std::vector<int> pianoNotes_; bool pianoPlaying_ = false;
+    int pianoPlayIdx_ = 0; double pianoNext_ = 0;
+    bool draggingToolbox_ = false, draggingMini_ = false;
+    float toolDragOffX_ = 0, toolDragOffY_ = 0;
+    float toolboxW() const { return 620.f * uiScale_; }
+    float toolboxH() const { return 470.f * uiScale_; }
+    float toolCardW() const { return 620.f * uiScale_; }
+    float toolCardH() const { return 460.f * uiScale_; }
+    void activateTool(int t);
+    void closeTool();
+    void toolScreenshot();
+    void drawToolbox(Painter& p);
+    void drawToolOverlay(Painter& p);
+    void drawToolCard(Painter& p);
+    void drawToolBar(Painter& p);
+    void toolPick(int val);
+    void toolItem(int val);
+    void toolFrame(double now);
+    void toolCameraShot();
+    void toolFuncAdd();
+    void drawFuncPanel(Painter& p);
+    void funcKey(int ch);
+    void settingsKey(int ch);
+    bool trackTouch(const Event& e);
+    void gestureStart();
+    void gestureApply();
+    FRect miniBoardRect() const;
+    FRect funcPlotRect() const;
+    bool trackFunctionTouch(const Event& e);
+    void beginMini(float x, float y, float pressure);
+    void moveMini(float x, float y, float pressure);
+    void endMini();
+    void openDirPicker();
+    void drawDirPicker(Painter& p);
+    void toolPianoPlay(int key);
+    void toolPianoExport();
+    void toolMindAdd();
+    float toolBarW() const;
+    float moreMenuH() const;
     // ---- select-tool passthrough & timer ----
     bool passthrough_ = false;
     std::vector<Rect> passthroughRects_;
@@ -177,7 +304,7 @@ private:
     void pushHit(FRect r, int id, int val = 0) { Hit h; h.r = r; h.id = id; h.value = val; (hitsTarget_ ? *hitsTarget_ : hits_).push_back(h); }
     int hitAt(float x, float y, int* val, bool aux = false) const;
     void doAction(int id, int val);
-    void rebuildScene();
+    void rebuildScene();   // marks the scene dirty; actual redraw happens once per frame
     void drawSceneBackground(Painter& p);
     void drawStroke(Painter& p, const Stroke& s, bool preview = false);
     void drawIcon(Painter& p, int icon, float cx, float cy, float s, uint32_t c);
@@ -209,6 +336,7 @@ private:
     void loadConfig();
     void saveConfig();
     std::string configString() const;
+    std::string rollPickedString() const;
     std::string cfgSig_; double cfgSaveAt_ = 0;
     float timerPanelW() const { return 272.f * uiScale_; }
     float timerPanelH() const { return (timerMode_ == 1 ? 432.f : 250.f) * uiScale_; }
@@ -216,7 +344,7 @@ private:
         int iv = int(timerDuration_); spinH_ = iv/3600; spinM_ = (iv/60)%60; spinS_ = iv%60;
     }
     int strokeIndexAt(float x, float y);
-    void normalEraseAt(float x, float y);
+    void normalEraseAt(float x, float y, float radOverride = 0.f);
     void toggleSelection(int idx);
     void selectInRect();
     void drawSelection(Painter& p);

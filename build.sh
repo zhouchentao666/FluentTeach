@@ -6,7 +6,7 @@ ROOT=$(pwd)
 OUT="$ROOT/dist"
 mkdir -p "$OUT"
 
-CORE="src/ft_core.cpp src/ft_ink.cpp src/ft_ui.cpp src/ft_input.cpp src/main.cpp"
+CORE="src/ft_core.cpp src/ft_ink.cpp src/ft_ui.cpp src/ft_input.cpp src/ft_tools.cpp src/main.cpp"
 CXXFLAGS="-std=c++17 -Os -ffunction-sections -fdata-sections -fno-exceptions -fno-rtti -s -Isrc"
 
 build_windows() {
@@ -21,8 +21,10 @@ build_windows() {
 }
 build_linux() {
   echo "==> Linux x86_64 (X11) ==>"
-  g++ $CXXFLAGS src/platform_x11.cpp $CORE -o "$OUT/FluentTeach" \
-      -Wl,--gc-sections -lX11 -ldl
+  XINC=""
+  [ -d /data/workspace/toolchain/root/usr/include/X11 ] && XINC="-I/data/workspace/toolchain/root/usr/include"
+  g++ $CXXFLAGS $XINC src/platform_x11.cpp $CORE -o "$OUT/FluentTeach" \
+      -Wl,--gc-sections /usr/lib/x86_64-linux-gnu/libX11.so.6 -ldl
   strip -s "$OUT/FluentTeach" 2>/dev/null || true
   ls -lh "$OUT/FluentTeach"
 }
@@ -39,6 +41,18 @@ build_selftest() {
   g++ -std=c++17 -O2 -Isrc tools/render_selftest.cpp src/ft_core.cpp -o /tmp/ft_render_selftest
   /tmp/ft_render_selftest /tmp/ft_render_selftest.png >/dev/null
   python3 tools/check_render.py /tmp/ft_render_selftest.png
+  echo "==> Multi-touch gesture selftest ==>"
+  if [ ! -x "$OUT/FluentTeach" ]; then echo "SKIP (Linux binary unavailable)"; return; fi
+  if command -v xvfb-run >/dev/null 2>&1; then
+    xvfb-run -a "$OUT/FluentTeach" --selftest-touch | tail -12
+  elif command -v Xvfb >/dev/null 2>&1; then
+    Xvfb :97 -screen 0 1440x900x24 -nolisten tcp >/dev/null 2>&1 &
+    XPID=$!; sleep 1.2
+    DISPLAY=:97 "$OUT/FluentTeach" --selftest-touch | tail -12
+    kill $XPID 2>/dev/null || true
+  else
+    echo "SKIP (no virtual display)"
+  fi
 }
 case "${1:-all}" in
   windows) build_windows ;;
