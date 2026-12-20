@@ -20,6 +20,13 @@ inline uint8_t G(uint32_t c) { return (c >> 8) & 255; }
 inline uint8_t B(uint32_t c) { return c & 255; }
 inline uint8_t A(uint32_t c) { return (c >> 24) & 255; }
 inline uint32_t withA(uint32_t c, uint8_t a) { return (c & 0x00ffffff) | (uint32_t(a) << 24); }
+// SINGLE source of truth for the pen palette. Index 0 is the DEFAULT pen
+// colour (red). Previously this array was duplicated in three .cpp files, so
+// changing the default silently desynced the swatches / hit colours.
+inline const uint32_t kPalette[] = {
+    rgba(0xff,0x4d,0x55), rgba(0x5b,0x9c,0xff), rgba(0x4c,0xd9,0xc8),
+    rgba(0xff,0xc7,0x4d), rgba(0xb9,0x8c,0xff), rgba(0x28,0x2c,0x34), rgba(0xff,0xff,0xff)
+};
 inline uint32_t mix(uint32_t a, uint32_t b, float t) {
     return rgba(uint8_t(R(a) + (R(b) - R(a)) * t), uint8_t(G(a) + (G(b) - G(a)) * t),
                 uint8_t(B(a) + (B(b) - B(a)) * t), uint8_t(A(a) + (A(b) - A(a)) * t));
@@ -29,6 +36,7 @@ inline float lerp(float a, float b, float t) { return a + (b - a) * t; }
 
 struct Rect { int x = 0, y = 0, w = 0, h = 0;
     bool inside(int px, int py) const { return px >= x && py >= y && px < x + w && py < y + h; }
+    bool operator==(const Rect& o) const { return x==o.x && y==o.y && w==o.w && h==o.h; }
 };
 struct FRect { float x, y, w, h;
     bool inside(float px, float py) const { return px >= x && py >= y && px < x + w && py < y + h; }
@@ -81,11 +89,16 @@ public:
     int  textW(const char* s, const Font& f = kFontSmall, float scale = 1.f) const;
     void blurInto(Painter& dst, int radius) const; // cheap downsampled box blur
     void setMaxBlend(bool on) { maxBlend_ = on; }  // ink accumulation: max coverage, no self-darkening
+    // Clip ALL primitives (including text) to a rectangle; used by the
+    // scrollable settings content area so rows never spill over the sidebar.
+    void setClip(int x, int y, int w, int h) { clipOn_ = true; cx_=x; cy_=y; cw_=w; ch_=h; }
+    void clearClip() { clipOn_ = false; }
 
 private:
     inline void blend(int x, int y, uint32_t c, uint8_t a);
     uint32_t* p_; int w_, h_;
     bool maxBlend_ = false;
+    bool clipOn_ = false; int cx_=0, cy_=0, cw_=0, ch_=0;
 };
 
 // ---------- Unified input events ----------
@@ -95,6 +108,7 @@ enum { VK_FT_ESC = 1, VK_FT_LEFT, VK_FT_RIGHT, VK_FT_UP, VK_FT_DOWN, VK_FT_PGUP,
 struct Event {
     int kind = EV_NONE;
     int x = 0, y = 0;            // client coords
+    int sx = 0, sy = 0;          // SCREEN/root coords (stable while a window is being dragged)
     int button = 0;              // 0 left, 1 right, 2 middle
     int pid = 0;                 // pointer id for multi-touch
     float pressure = 0.f;        // 0 = unknown -> velocity model
@@ -141,6 +155,18 @@ public:
     virtual bool pptGo(int dir) { (void)dir; return false; }
     virtual bool pptExit() { return false; }
     // A real OS-level secondary window (for Settings), with its own framebuffer.
+    // Absolute, screen-coordinate based aux-window drag. Using client-space
+    // deltas oscillates: moving the window changes the cursor's client coords
+    // by exactly -delta, so the next event moves it back -> visible twitching.
+    virtual void auxStartDrag(int sx, int sy) { (void)sx; (void)sy; }
+    virtual void auxDrag(int sx, int sy) { (void)sx; (void)sy; }
+    virtual void auxMove(int dx, int dy) { (void)dx; (void)dy; }
+    virtual void setPassthroughRects(bool on, const std::vector<Rect>& rects) {
+        setPassthrough(on, rects.empty() ? Rect{} : rects[0]);
+    }
+    // OS login auto-start. Returns false when the platform has no implementation.
+    virtual bool autoStart() { return false; }
+    virtual bool setAutoStart(bool on) { (void)on; return false; }
     virtual bool auxWindow(bool on, int w, int h) { (void)on; (void)w; (void)h; return false; }
     virtual uint32_t* auxFramebuffer(int* w, int* h) { *w = *h = 0; return nullptr; }
     virtual void auxPresent() {}

@@ -27,15 +27,19 @@ struct LaserDot { float x, y; double t; };
 enum HitId {
     H_NONE = 0, H_TOOL = 1000, H_COLOR = 1100, H_WIDTH = 1200, H_SHAPE = 1300,
     H_MODE = 1400, H_BG = 1500, H_DOCK = 1600, H_LANG = 1700,
-    H_SETTINGS, H_HELP, H_MORE, H_CLOSE_PANEL, H_PREV, H_NEXT, H_PAGEADD, H_EXPORT,
+    H_SETTINGS, H_HELP, H_MORE, H_CLOSE_PANEL, H_PREV, H_NEXT, H_EXPORT,
     H_SAVE, H_OPEN, H_TOGGLE_SMART, H_TOGGLE_PALM, H_TOGGLE_PSPEED, H_TOGGLE_PRESSURE,
     H_TOGGLE_THEME, H_OPACITY, H_SCALE, H_ERASEPAGE, H_QUIT,
-    H_TBAR_DRAG, H_PALETTE_TOGGLE, H_BACK_FLOAT,
+    H_TBAR_DRAG, H_PALETTE_TOGGLE,
     H_PEN_BTN, H_ERASE_BTN, H_COLLAPSE, H_EXPAND,
     H_PEN_TYPE, H_ERASE_MODE, H_ERASE_SIZE, H_CLEAR_ALL,
     H_TIMER_OPEN, H_TIMER_MODE, H_TIMER_RUN, H_TIMER_RESET, H_TIMER_PLUS, H_TIMER_MINUS, H_TIMER_CLOSE,
     H_TIMER_FULL, H_TIMER_DRAG, H_PILL_DRAG, H_ACCENT,
-    H_PPT_EXIT, H_TIMER_SPIN, H_SETTINGS_DRAG
+    H_PPT_EXIT, H_TIMER_SPIN, H_SETTINGS_DRAG, H_SETTINGS_TAB, H_SETTINGS_SCROLL,
+    H_TIMER_PRESET, H_TOGGLE_AUTOSTART, H_SELECT_MODE,
+    // context toolbar shown when strokes are selected (Seewo-style)
+    H_SEL_MOVE, H_SEL_CLONE, H_SEL_RESIZE, H_SEL_COLOR, H_SEL_DELETE,
+    H_SEL_COLOR_PICK, H_SEL_HANDLE
 };
 struct Hit { FRect r; int id; int value; };
 
@@ -78,6 +82,7 @@ private:
     Tool tool_ = T_SOFT;
     ShapeKind shape_ = S_SMART;
     uint32_t color_ = rgba(0x4c, 0xd9, 0xc8);
+    int penColor_ = -1;            // palette INDEX explicitly chosen; -1 = default red
     float width_ = 4.f;
     bool dark_ = true;
     float uiScale_ = 1.f;
@@ -87,6 +92,7 @@ private:
     int bgColor_ = 0;
     bool smartDraw_ = true, palmErase_ = false, penSpeedErase_ = false, pressure_ = true;
     bool topmost_ = true, clickThrough_ = false, frozen_ = false;
+    bool autostart_ = false;
     int page_ = 0, pageCount_ = 3;
     int langListSel_ = 0;
 
@@ -109,6 +115,11 @@ private:
     int popover_ = 0;              // 0 none, 1 pen panel, 2 eraser panel
     bool collapsed_ = false;       // toolbar folded into a small pill
     float toolbarX_ = -1.f, toolbarY_ = -1.f;   // -1 => auto place
+    float savedToolbarX_ = -1.f, savedToolbarY_ = -1.f;
+    bool slidesDocked_ = false;
+    int settingsTab_ = 0; float settingsScroll_ = 0.f, settingsMaxScroll_ = 0.f;
+    float lastAuxX_ = 0.f, lastAuxY_ = 0.f;
+    float settingsWinW_ = 560.f, settingsWinH_ = 520.f;
     float toolbarW_ = 0, toolbarH_ = 0;
     bool draggingBar_ = false; float dragOffX_ = 0, dragOffY_ = 0;
     // double-click detection on the compact toolbar
@@ -118,13 +129,25 @@ private:
                std::fabs(mx_ - lastClickX_) < 24.f && std::fabs(my_ - lastClickY_) < 24.f;
     }
     // eraser options
-    int eraseMode_ = 1;            // 0 area erase, 1 stroke eraser (default)
+    int eraseMode_ = 1;            // 0 area erase, 1 stroke eraser, 2 normal eraser
+    int lastPenTool_ = T_SOFT;
+    // Select tool sub-modes (double-click the Select button):
+    // 0 operate the app behind (whiteboard: n/a), 1 move ink, 2 select ink
+    int selectMode_ = 0;
+    int movingStroke_ = -1; float moveLastX_ = 0, moveLastY_ = 0;
+    bool selectRect_ = false; float selX0_=0, selY0_=0, selX1_=0, selY1_=0;
+    std::vector<int> selected_;
+    bool movingSelection_ = false; float selLastX_ = 0, selLastY_ = 0;
+    bool selColorOpen_ = false;
+    int resizeHandle_ = -1;                 // 0..3 corner being dragged, -1 idle
+    float resizeAx_=0, resizeAy_=0, resizeW0_=0, resizeH0_=0;
+    std::vector<Stroke> resizeOrig_;
     int eraseSize_ = 1;            // 0 small, 1 medium, 2 large
     bool areaErase_ = false; float areaX0_ = 0, areaY0_ = 0, areaX1_ = 0, areaY1_ = 0;
 
     // ---- select-tool passthrough & timer ----
     bool passthrough_ = false;
-    Rect passthroughKeep_{};
+    std::vector<Rect> passthroughRects_;
     bool timerOpen_ = false;
     int timerMode_ = 0;             // 0 stopwatch, 1 countdown, 2 world clock
     bool timerRunning_ = false;
@@ -164,7 +187,6 @@ private:
     void drawPenPanel(Painter& p, float x, float y);
     void drawEraserPanel(Painter& p, float x, float y);
     void drawAreaRect(Painter& p);
-    void drawTopBar(Painter& p);
     void drawPageCtl(Painter& p, float alpha);
     void drawSettings(Painter& p, float slide);
     void drawMore(Painter& p, float slide);
@@ -183,6 +205,28 @@ private:
     void eraseInRect();
     void rebuildFromPage();
     void switchPage(int d);
+    // Settings persistence (plain key=value file in the user's home dir).
+    void loadConfig();
+    void saveConfig();
+    std::string configString() const;
+    std::string cfgSig_; double cfgSaveAt_ = 0;
+    float timerPanelW() const { return 272.f * uiScale_; }
+    float timerPanelH() const { return (timerMode_ == 1 ? 432.f : 250.f) * uiScale_; }
+    void syncSpinFromDuration() {
+        int iv = int(timerDuration_); spinH_ = iv/3600; spinM_ = (iv/60)%60; spinS_ = iv%60;
+    }
+    int strokeIndexAt(float x, float y);
+    void normalEraseAt(float x, float y);
+    void toggleSelection(int idx);
+    void selectInRect();
+    void drawSelection(Painter& p);
+    bool selectionBounds(float* x0, float* y0, float* x1, float* y1);
+    void drawSelectionToolbar(Painter& p, float x0, float y0, float x1, float y1);
+    void drawEraserCursor(Painter& p);
+    void cloneSelection(); void deleteSelection();
+    void colorSelection(uint32_t c);
+    void applyResize(float mx, float my);
+    void drawSelectPanel(Painter& p, float x, float y);
     void save(const char* path);
     void open(const char* path);
     void exportPNG();

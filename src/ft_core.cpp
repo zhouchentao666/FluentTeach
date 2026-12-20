@@ -39,6 +39,7 @@ int Font::width(const char* s) const {
 
 // ---------------- painter ----------------
 void Painter::blend(int x, int y, uint32_t c, uint8_t a) {
+    if (clipOn_ && (x < cx_ || y < cy_ || x >= cx_ + cw_ || y >= cy_ + ch_)) return;
     if (x < 0 || y < 0 || x >= w_ || y >= h_) return;
     uint32_t sa = uint32_t(A(c)) * a / 255;
     if (!sa) return;
@@ -73,6 +74,10 @@ void Painter::clear(uint32_t c) {
 void Painter::blit(const uint32_t* src) { memcpy(p_, src, size_t(w_) * h_ * 4); maxBlend_ = false; }
 void Painter::fillRect(int x, int y, int w, int h, uint32_t c) {
     int x0 = std::max(0, x), y0 = std::max(0, y), x1 = std::min(w_, x + w), y1 = std::min(h_, y + h);
+    if (clipOn_) {
+        x0 = std::max(x0, cx_); y0 = std::max(y0, cy_);
+        x1 = std::min(x1, cx_ + cw_); y1 = std::min(y1, cy_ + ch_);
+    }
     if (A(c) == 255 && !maxBlend_) {
         for (int yy = y0; yy < y1; ++yy) { uint32_t* row = p_ + yy * w_; for (int xx = x0; xx < x1; ++xx) row[xx] = c; }
     } else {

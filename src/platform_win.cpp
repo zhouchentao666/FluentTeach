@@ -23,6 +23,44 @@
 
 namespace ft {
 
+// HKCU Run-key auto-start. advapi32 is loaded dynamically so the import table
+// stays at the small set of OS DLLs we already link (no new link dependency).
+static const char* kRunKey = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+static const char* kRunName = "FluentTeach";
+struct RegApi {
+    HMODULE lib = nullptr;
+    LONG (*open)(HKEY, LPCSTR, DWORD, REGSAM, PHKEY) = nullptr;
+    LONG (*set)(HKEY, LPCSTR, DWORD, DWORD, const BYTE*, DWORD) = nullptr;
+    LONG (*del)(HKEY, LPCSTR) = nullptr;
+    LONG (*query)(HKEY, LPCSTR, LPDWORD, LPDWORD, LPBYTE, LPDWORD) = nullptr;
+    LONG (*close)(HKEY) = nullptr;
+    bool ok() const { return open && set && del && query && close; }
+};
+static const RegApi& regApi() {
+    static RegApi a = [] {
+        RegApi r;
+        r.lib = LoadLibraryA("advapi32.dll");
+        if (r.lib) {
+            r.open  = (decltype(r.open)) GetProcAddress(r.lib, "RegOpenKeyExA");
+            r.set   = (decltype(r.set))  GetProcAddress(r.lib, "RegSetValueExA");
+            r.del   = (decltype(r.del))  GetProcAddress(r.lib, "RegDeleteValueA");
+            r.query = (decltype(r.query))GetProcAddress(r.lib, "RegQueryValueExA");
+            r.close = (decltype(r.close))GetProcAddress(r.lib, "RegCloseKey");
+        }
+        return r;
+    }();
+    return a;
+}
+static std::string selfExe() {
+    char b[MAX_PATH * 2] = {};
+    GetModuleFileNameA(nullptr, b, DWORD(sizeof(b) - 1));
+    return std::string(1, '"') + b + std::string(1, '"');
+}
+static bool regOpen(HKEY* out, REGSAM access) {
+    const RegApi& a = regApi();
+    return a.ok() && a.open(HKEY_CURRENT_USER, kRunKey, 0, access, out) == 0;
+}
+
 class WinPlatform : public Platform {
 public:
     bool init(PlatformConfig& cfg) override {
@@ -169,13 +207,13 @@ public:
         }
         if (!auxClass_) return false;
         if (!auxHwnd_) {
-            RECT rc{0, 0, w, h};
-            AdjustWindowRect(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE);
-            int ww = rc.right - rc.left, wh = rc.bottom - rc.top;
+            // CUSTOM (self-drawn) window: no OS caption/border. The client
+            // rect IS the framebuffer rect, so hit coordinates never offset.
             int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
-            auxHwnd_ = CreateWindowExA(0, "FluentTeachSettingsWindow", "FluentTeach - Settings",
-                                       WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-                                       (sw-ww)/2, (sh-wh)/2, ww, wh, hwnd_, nullptr, inst_, nullptr);
+            auxWinX_ = (sw-w)/2; auxWinY_ = (sh-h)/2;
+            auxHwnd_ = CreateWindowExA(WS_EX_TOOLWINDOW, "FluentTeachSettingsWindow", "FluentTeach - Settings",
+                                       WS_POPUP | WS_VISIBLE,
+                                       auxWinX_, auxWinY_, w, h, hwnd_, nullptr, inst_, nullptr);
             if (!auxHwnd_) return false;
             SetWindowLongPtrA(auxHwnd_, GWLP_USERDATA, (LONG_PTR)this);
             ShowWindow(auxHwnd_, SW_SHOW);
@@ -191,6 +229,19 @@ public:
         }
         return true;
     }
+    void setPassthroughRects(bool on, const std::vector<Rect>&) override {
+        // Windows layered hit-testing is per-pixel: opaque UI pixels stay
+        // clickable, transparent background passes through to other apps.
+        passthrough_ = on;
+    }
+    void auxStartDrag(int sx, int sy) override { grabX_ = sx - auxWinX_; grabY_ = sy - auxWinY_; }
+    void auxDrag(int sx, int sy) override {
+        if (!auxHwnd_) return;
+        auxWinX_ = sx - grabX_; auxWinY_ = sy - grabY_;
+        SetWindowPos(auxHwnd_, nullptr, auxWinX_, auxWinY_, 0, 0,
+                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    void auxMove(int dx, int dy) override { auxDrag(auxWinX_ + grabX_ + dx, auxWinY_ + grabY_ + dy); }
     uint32_t* auxFramebuffer(int* w, int* h) override { *w = auxW_; *h = auxH_; return auxBuf_.empty() ? nullptr : auxBuf_.data(); }
     void auxPresent() override {
         if (!auxHwnd_ || auxBuf_.empty()) return;
@@ -199,6 +250,30 @@ public:
         ReleaseDC(auxHwnd_, dc);
     }
     void openUrl(const char* url) override { ShellExecuteA(nullptr, "open", url, nullptr, nullptr, SW_SHOWNORMAL); }
+    bool autoStart() override {
+        const RegApi& a = regApi();
+        HKEY k = nullptr;
+        if (!regOpen(&k, KEY_QUERY_VALUE)) return false;
+        DWORD type = 0, size = 0;
+        LONG r = a.query(k, kRunName, nullptr, &type, nullptr, &size);
+        a.close(k);
+        return r == 0 && type == REG_SZ && size > 0;
+    }
+    bool setAutoStart(bool on) override {
+        const RegApi& a = regApi();
+        HKEY k = nullptr;
+        if (!regOpen(&k, KEY_QUERY_VALUE | KEY_SET_VALUE)) return false;
+        LONG r;
+        if (on) {
+            std::string cmd = selfExe();
+            r = a.set(k, kRunName, 0, REG_SZ, (const BYTE*)cmd.c_str(), DWORD(cmd.size() + 1));
+        } else {
+            r = a.del(k, kRunName);
+            if (r == 2 /*ERROR_FILE_NOT_FOUND*/) r = 0;   // already absent
+        }
+        a.close(k);
+        return r == 0;
+    }
     void quit() override { quit_ = true; PostQuitMessage(0); }
 
 private:
@@ -269,11 +344,16 @@ private:
         switch (msg) {
         case WM_CLOSE: e.kind = EV_AUXCLOSE; ShowWindow(hwnd, SW_HIDE); break;
         case WM_DESTROY: return 0;
-        case WM_MOUSEMOVE: e.kind = EV_MOVE; e.x = GET_X_LPARAM(lp); e.y = GET_Y_LPARAM(lp); break;
-        case WM_LBUTTONDOWN: e.kind = EV_DOWN; e.button = 0; e.x = GET_X_LPARAM(lp); e.y = GET_Y_LPARAM(lp); break;
-        case WM_LBUTTONUP: e.kind = EV_UP; e.button = 0; e.x = GET_X_LPARAM(lp); e.y = GET_Y_LPARAM(lp); break;
-        case WM_RBUTTONDOWN: e.kind = EV_DOWN; e.button = 1; e.x = GET_X_LPARAM(lp); e.y = GET_Y_LPARAM(lp); break;
-        case WM_RBUTTONUP: e.kind = EV_UP; e.x = GET_X_LPARAM(lp); e.y = GET_Y_LPARAM(lp); break;
+        case WM_MOUSEMOVE: case WM_LBUTTONDOWN: case WM_LBUTTONUP:
+        case WM_RBUTTONDOWN: case WM_RBUTTONUP: {
+            e.x = GET_X_LPARAM(lp); e.y = GET_Y_LPARAM(lp);
+            POINT pt{e.x, e.y}; ClientToScreen(hwnd, &pt);
+            e.sx = pt.x; e.sy = pt.y;
+            if (msg == WM_MOUSEMOVE) e.kind = EV_MOVE;
+            else if (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN) { e.kind = EV_DOWN; e.button = msg == WM_LBUTTONDOWN ? 0 : 1; }
+            else e.kind = EV_UP;
+            break;
+        }
         case WM_MOUSEWHEEL: {
             e.kind = EV_WHEEL; e.wheel = float(GET_WHEEL_DELTA_WPARAM(wp));
             POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}; ScreenToClient(hwnd, &pt);
@@ -289,7 +369,8 @@ private:
             UINT32 pid = GET_POINTERID_WPARAM(wp);
             POINTER_INFO pi{};
             if (GetPointerInfo(pid, &pi)) {
-                POINT pt = pi.ptPixelLocation; ScreenToClient(hwnd, &pt);
+                POINT sp = pi.ptPixelLocation; e.sx = sp.x; e.sy = sp.y;
+                POINT pt = sp; ScreenToClient(hwnd, &pt);
                 e.x = pt.x; e.y = pt.y; e.pid = int(pid);
                 e.kind = msg == WM_POINTERDOWN ? EV_DOWN : msg == WM_POINTERUP ? EV_UP : EV_MOVE;
                 e.button = 0;
@@ -350,7 +431,8 @@ private:
                 // pointer must never suppress real mouse messages (that caused
                 // random 0.3s ink dropouts on some devices).
                 if (pi.pointerType != PT_MOUSE) self->lastPointerT_ = self->now();
-                POINT pt = pi.ptPixelLocation; ScreenToClient(hwnd, &pt);
+                POINT sp = pi.ptPixelLocation; e.sx = sp.x; e.sy = sp.y;
+                POINT pt = sp; ScreenToClient(hwnd, &pt);
                 e.x = pt.x; e.y = pt.y; e.pid = int(pid);
                 if (pi.pointerType == PT_PEN) {
                     POINTER_PEN_INFO ppi{}; if (GetPointerPenInfo(pid, &ppi)) e.pressure = ppi.pressure / 1024.f;
@@ -371,6 +453,7 @@ private:
     HWND hwnd_ = nullptr, auxHwnd_ = nullptr; HINSTANCE inst_ = nullptr;
     bool auxClass_ = false;
     std::vector<uint32_t> auxBuf_; int auxW_ = 0, auxH_ = 0; BITMAPINFO auxBmi_{};
+    int auxWinX_ = 0, auxWinY_ = 0, grabX_ = 0, grabY_ = 0;
     std::vector<uint32_t> buf_; int w_ = 0, h_ = 0;
     bool layered_ = false, full_ = false, topmost_ = false, click_ = false, passthrough_ = false, quit_ = false;
     PptLink link_;

@@ -1,14 +1,12 @@
 #include "ft_app.h"
 #include <cstdio>
 #include <sstream>
+#include <fstream>
+#include <cstdlib>
+#include <cstring>
 
 namespace ft {
 
-static const uint32_t kPalette[] = {
-    rgba(0x4c, 0xd9, 0xc8), rgba(0x5b, 0x9c, 0xff), rgba(0xf5, 0x76, 0x7e),
-    rgba(0xff, 0xc7, 0x4d), rgba(0xb9, 0x8c, 0xff), rgba(0x28, 0x2c, 0x34),
-    rgba(0xff, 0xff, 0xff)
-};
 static int sceneOf(Mode m) { return m == M_BOARD ? 1 : (m == M_SLIDES ? 2 : 0); }
 static float distToSeg(float px, float py, float ax, float ay, float bx, float by) {
     float dx = bx - ax, dy = by - ay;
@@ -26,6 +24,7 @@ void App::init(Platform* p, int w, int h) {
     sceneBuf_.assign(size_t(W_) * H_, 0);
     scene_ = Painter(sceneBuf_.data(), W_, H_);
     color_ = kPalette[0];
+    loadConfig();
     setMode(M_FLOAT);        // start as a bare floating toolbar over the desktop
     rebuildScene();
     dirty_ = true;
@@ -43,6 +42,27 @@ void App::resize(int w, int h) {
 void App::toast(const char* s) { toast_ = s; toastUntil_ = t_ + 2.2; dirty_ = true; }
 
 void App::setMode(Mode m) {
+    // Slideshow auto-dock: if the main toolbar is not already at the bottom
+    // centre, move it there so it lines up with the shared bottom-right
+    // page/exit container. Leaving the slideshow restores the exact old spot.
+    {
+        float s = uiScale_;
+        const int N = 7;
+        float tw = N*56.f*s + 2*8.f*s + 18.f*s, th = 56.f*s + 14.f*s;
+        float dockX = (W_ - tw)*.5f, dockY = H_ - th - 12.f*s;
+        if (m == M_SLIDES && !slidesDocked_) {
+            float cx = toolbarX_ >= 0 ? toolbarX_ : (W_ - tw)*.5f;
+            float cy = toolbarY_ >= 0 ? toolbarY_ : H_ - th - 24.f*s;
+            savedToolbarX_ = cx; savedToolbarY_ = cy;
+            if (std::fabs(cx - dockX) > 2.f || std::fabs(cy - dockY) > 2.f) {
+                toolbarX_ = dockX; toolbarY_ = dockY;
+            }
+            slidesDocked_ = true;
+        } else if (m != M_SLIDES && slidesDocked_) {
+            toolbarX_ = savedToolbarX_; toolbarY_ = savedToolbarY_;
+            slidesDocked_ = false;
+        }
+    }
     mode_ = m; panX_ = panY_ = 0; zoom_ = 1.f;
     // Board = borderless full-screen window. Float / desktop / slides = transparent
     // always-on-top overlay, so real PowerPoint/WPS slideshows stay visible underneath.
@@ -182,7 +202,10 @@ void App::drawStroke(Painter& p, const Stroke& s, bool preview) {
         } else if (s.tool == T_PEN) w = base * (.7f + .3f * q[i].p);
         else if (s.tool == T_HIGHLIGHT) w = base * 4.2f;
         w = std::max(.7f, w);
-        p.line(X(q[i].x), Y(q[i].y), X(q[i+1].x), Y(q[i+1].y), w, col, false);
+        // Butt caps (false) left tiny wedge gaps at every bend / joint because
+        // the capsule coverage is clipped exactly at the segment endpoints.
+        // Round caps overlap the joints; max-blend means no self-darkening.
+        p.line(X(q[i].x), Y(q[i].y), X(q[i+1].x), Y(q[i+1].y), w, col);
     }
     if (preview && s.tool == T_LASER) { /* transient, handled separately */ }
 }
@@ -208,6 +231,7 @@ void App::beginPoint(float x, float y, float pressure, int pid) {
             areaErase_ = true; areaX0_ = areaX1_ = x; areaY0_ = areaY1_ = y;
             dirty_ = true; return;
         }
+        if (eraseMode_ == 2) { normalEraseAt(x, y); return; }
         eraseAt(x, y); return;
     }
     if (tool_ == T_LASER) { laser_.push_back({x, y, evtT_}); return; }
@@ -230,6 +254,12 @@ void App::movePoint(float x, float y, float pressure) {
         downX_ = x; downY_ = y; rebuildScene(); return;
     }
     if (tool_ == T_LASER) { laser_.push_back({x, y, evtT_}); dirty_ = true; return; }
+    // Erasers work continuously while the pointer is down (the ink path is
+    // not active here, so movePoint would otherwise return immediately).
+    if (tool_ == T_ERASE && pressed_ && downId_ == H_NONE) {
+        if (eraseMode_ == 2) normalEraseAt(x, y); else eraseAt(x, y);
+        return;
+    }
     if (!drawing_) return;
     float px = wx(x), py = wy(y);
     if (mode_ != M_BOARD) { px = x; py = y; }
@@ -297,6 +327,67 @@ void App::trySmartShape() {
         cur_.pts[0] = {mnx, mny, 1.f, evtT_}; cur_.pts.push_back({mxx, mxy, 1.f, evtT_});
     }
 }
+// Locate the topmost stroke under (x,y) without modifying it.
+int App::strokeIndexAt(float x, float y) {
+    float ex = wx(x), ey = wy(y);
+    if (mode_ != M_BOARD) { ex = x; ey = y; }
+    static const float kEraseRad[] = { 8.f, 18.f, 34.f };
+    float rad = kEraseRad[eraseSize_] / (mode_ == M_BOARD ? zoom_ : 1.f);
+    for (size_t i = strokes_.size(); i-- > 0;) {
+        const Stroke& s = strokes_[i];
+        if (s.page != page_ || s.scene != sceneOf(mode_)) continue;
+        bool hit = false;
+        if (s.shape >= 0 && s.pts.size() >= 2) {
+            const InkPoint& a = s.pts.front(); const InkPoint& b = s.pts.back();
+            if (s.shape == S_LINE || s.shape == S_ARROW) hit = distToSeg(ex,ey,a.x,a.y,b.x,b.y) < rad;
+            else { float x0=std::min(a.x,b.x), x1=std::max(a.x,b.x), y0=std::min(a.y,b.y), y1=std::max(a.y,b.y);
+                   hit = distToSeg(ex,ey,x0,y0,x1,y0) < rad || distToSeg(ex,ey,x1,y0,x1,y1) < rad ||
+                         distToSeg(ex,ey,x1,y1,x0,y1) < rad || distToSeg(ex,ey,x0,y1,x0,y0) < rad; }
+        } else {
+            for (size_t k = 1; k < s.pts.size(); ++k)
+                if (distToSeg(ex, ey, s.pts[k-1].x, s.pts[k-1].y, s.pts[k].x, s.pts[k].y) < rad + s.width*.5f) { hit = true; break; }
+        }
+        if (hit) return int(i);
+    }
+    return -1;
+}
+// NORMAL ERASER: unlike the stroke eraser (which deletes the whole stroke),
+// this cuts only the part of the ink covered by the eraser disc and keeps the
+// remaining segments as separate strokes -- the way a physical eraser works.
+void App::normalEraseAt(float x, float y) {
+    float ex = wx(x), ey = wy(y);
+    if (mode_ != M_BOARD) { ex = x; ey = y; }
+    static const float kEraseRad[] = { 8.f, 18.f, 34.f };
+    float rad = kEraseRad[eraseSize_] / (mode_ == M_BOARD ? zoom_ : 1.f);
+    int sc = sceneOf(mode_);
+    std::vector<Stroke> out;
+    bool changed = false;
+    for (const Stroke& s : strokes_) {
+        if (s.page != page_ || s.scene != sc || s.shape >= 0 || s.pts.size() < 2) { out.push_back(s); continue; }
+        std::vector<InkPoint> seg;
+        auto flush = [&]() {
+            if (seg.size() >= 2) { Stroke n = s; n.pts = seg; out.push_back(n); }
+            seg.clear();
+        };
+        for (size_t k = 0; k < s.pts.size(); ++k) {
+            const InkPoint& q = s.pts[k];
+            bool cut = (q.x-ex)*(q.x-ex) + (q.y-ey)*(q.y-ey) < rad*rad;
+            if (!cut && k > 0) cut = distToSeg(ex, ey, s.pts[k-1].x, s.pts[k-1].y, q.x, q.y) < rad;
+            if (cut) flush();
+            else seg.push_back(q);
+        }
+        flush();
+        if (out.size() > strokes_.size()) changed = true;   // at least one split happened
+    }
+    // 'changed' above is only a hint; compare properly by counting split pieces.
+    {
+        size_t before = 0, after = 0;
+        for (const Stroke& s : strokes_) if (s.page == page_ && s.scene == sc) ++before;
+        for (const Stroke& s : out)     if (s.page == page_ && s.scene == sc) ++after;
+        changed = (before != after);
+    }
+    if (changed) { strokes_.swap(out); redo_.clear(); selected_.clear(); rebuildScene(); }
+}
 void App::eraseAt(float x, float y) {
     float ex = wx(x), ey = wy(y);
     if (mode_ != M_BOARD) { ex = x; ey = y; }
@@ -319,7 +410,7 @@ void App::eraseAt(float x, float y) {
         }
         if (hit) { strokes_.erase(strokes_.begin() + i); changed = true; break; }
     }
-    if (changed) { redo_.clear(); rebuildScene(); }
+    if (changed) { redo_.clear(); selected_.clear(); rebuildScene(); }
 }
 // Erase every stroke whose rendered geometry intersects the dragged rectangle.
 void App::eraseInRect() {
@@ -364,7 +455,7 @@ void App::eraseInRect() {
 void App::clearPage() {
     std::vector<Stroke> keep;
     for (auto& s : strokes_) if (s.page != page_ || s.scene != sceneOf(mode_)) keep.push_back(s);
-    strokes_.swap(keep); redo_.clear(); rebuildScene();
+    strokes_.swap(keep); redo_.clear(); selected_.clear(); rebuildScene();
     toast(T("已清空本页墨迹", "Page ink cleared"));
 }
 void App::undo() {
@@ -433,4 +524,182 @@ void App::exportPNG() {
     else toast(T("导出失败", "Export failed"));
 }
 
+
+// ---------------- select-tool ink manipulation ----------------
+void App::toggleSelection(int idx) {
+    for (size_t i = 0; i < selected_.size(); ++i)
+        if (selected_[i] == idx) { selected_.erase(selected_.begin() + i); dirty_ = true; return; }
+    selected_.push_back(idx); dirty_ = true;
+}
+void App::selectInRect() {
+    float x0 = std::min(selX0_,selX1_), x1 = std::max(selX0_,selX1_);
+    float y0 = std::min(selY0_,selY1_), y1 = std::max(selY0_,selY1_);
+    if (x1-x0 < 4 && y1-y0 < 4) { dirty_ = true; return; }
+    bool board = mode_ == M_BOARD;
+    auto X = [&](float v) { return board ? vx(v) : v; };
+    auto Y = [&](float v) { return board ? vy(v) : v; };
+    int sc = sceneOf(mode_);
+    selected_.clear();
+    for (size_t i = 0; i < strokes_.size(); ++i) {
+        const Stroke& s = strokes_[i];
+        if (s.page != page_ || s.scene != sc || s.pts.empty()) continue;
+        float mnx=1e9f, mxx=-1e9f, mny=1e9f, mxy=-1e9f;
+        for (const InkPoint& q : s.pts) {
+            mnx=std::min(mnx,X(q.x)); mxx=std::max(mxx,X(q.x));
+            mny=std::min(mny,Y(q.y)); mxy=std::max(mxy,Y(q.y));
+        }
+        if (mxx >= x0 && mnx <= x1 && mxy >= y0 && mny <= y1) selected_.push_back(int(i));
+    }
+    toast(T("已框选笔迹","Strokes selected"));
+    dirty_ = true;
+}
+// ---------------- selected-ink operations (Seewo-style) ----------------
+void App::cloneSelection() {
+    if (selected_.empty()) return;
+    float dx = 26.f, dy = 26.f;
+    if (mode_ == M_BOARD) { dx /= zoom_; dy /= zoom_; }
+    std::vector<int> fresh;
+    for (int idx : selected_) {
+        if (idx < 0 || size_t(idx) >= strokes_.size()) continue;
+        Stroke n = strokes_[size_t(idx)];
+        for (InkPoint& q : n.pts) { q.x += dx; q.y += dy; }
+        n.born = t_;
+        strokes_.push_back(n);
+        fresh.push_back(int(strokes_.size()) - 1);
+    }
+    if (fresh.empty()) return;
+    selected_ = fresh; selColorOpen_ = false; resizeHandle_ = -1;
+    redo_.clear(); rebuildScene();
+    toast(T("已克隆笔迹","Ink cloned"));
+}
+void App::deleteSelection() {
+    if (selected_.empty()) return;
+    std::vector<bool> drop(strokes_.size(), false);
+    for (int idx : selected_) if (idx >= 0 && size_t(idx) < strokes_.size()) drop[size_t(idx)] = true;
+    std::vector<Stroke> keep;
+    for (size_t i = 0; i < strokes_.size(); ++i) if (!drop[i]) keep.push_back(strokes_[i]);
+    strokes_.swap(keep);
+    selected_.clear(); selColorOpen_ = false; resizeHandle_ = -1; redo_.clear();
+    rebuildScene(); toast(T("已删除选中笔迹","Selection deleted"));
+}
+void App::colorSelection(uint32_t c) {
+    if (selected_.empty()) return;
+    for (int idx : selected_) if (idx >= 0 && size_t(idx) < strokes_.size()) strokes_[size_t(idx)].color = c;
+    redo_.clear(); rebuildScene(); dirty_ = true;
+}
+// Scale every selected stroke around the corner opposite the dragged handle.
+void App::applyResize(float mx, float my) {
+    if (resizeHandle_ < 0 || resizeOrig_.size() != selected_.size()) return;
+    float nw = std::max(10.f, std::fabs(mx - resizeAx_));
+    float nh = std::max(10.f, std::fabs(my - resizeAy_));
+    float sx = nw / std::max(10.f, resizeW0_), sy = nh / std::max(10.f, resizeH0_);
+    sx = clampf(sx, .08f, 12.f); sy = clampf(sy, .08f, 12.f);
+    float ax = wx(resizeAx_), ay = wy(resizeAy_);   // world-space anchor
+    for (size_t k = 0; k < selected_.size(); ++k) {
+        int idx = selected_[k];
+        if (idx < 0 || size_t(idx) >= strokes_.size()) continue;
+        Stroke n = resizeOrig_[k];
+        for (InkPoint& q : n.pts) { q.x = ax + (q.x - ax)*sx; q.y = ay + (q.y - ay)*sy; }
+        n.width = clampf(n.width * (sx+sy)*.5f, .8f, 60.f);
+        strokes_[size_t(idx)] = n;
+    }
+    redo_.clear(); rebuildScene(); dirty_ = true;
+}
+// ---------------- settings persistence ----------------
+// Small ASCII key=value file: no dependency, human-editable, and written only
+// when the serialized config actually changes (debounced in frame()).
+static std::string cfgPath() { return homeDir() + "/FluentTeach.cfg"; }
+
+std::string App::configString() const {
+    char buf[2048];
+    snprintf(buf, sizeof(buf),
+        "v=1\n"
+        "dark=%d\nscale=%.4f\nopacity=%.4f\ndock=%d\naccent=%d\n"
+        "penColor=%d\nwidth=%.3f\nbgStyle=%d\nbgColor=%d\n"
+        "smart=%d\npalm=%d\npspeed=%d\npressure=%d\n"
+        "topmost=%d\nclickThrough=%d\nlang=%d\nautostart=%d\n"
+        "eraseMode=%d\neraseSize=%d\nselectMode=%d\nshape=%d\ntool=%d\n"
+        "toolbarX=%.2f\ntoolbarY=%.2f\n"
+        "timerMode=%d\ntimerDuration=%.2f\nspinH=%d\nspinM=%d\nspinS=%d\n",
+        dark_?1:0, uiScale_, opacity_, dock_, accentIdx_,
+        penColor_, width_, bgStyle_, bgColor_,
+        smartDraw_?1:0, palmErase_?1:0, penSpeedErase_?1:0, pressure_?1:0,
+        topmost_?1:0, clickThrough_?1:0, int(g_lang), autostart_?1:0,
+        eraseMode_, eraseSize_, selectMode_, int(shape_), int(tool_),
+        toolbarX_, toolbarY_,
+        timerMode_, timerDuration_, spinH_, spinM_, spinS_);
+    return buf;
+}
+void App::saveConfig() {
+    std::ofstream f(cfgPath(), std::ios::binary | std::ios::trunc);
+    if (!f) return;
+    std::string s = configString();
+    f.write(s.data(), std::streamsize(s.size()));
+    cfgSig_ = s;
+}
+void App::loadConfig() {
+    std::ifstream f(cfgPath(), std::ios::binary);
+    if (!f) { cfgSig_ = configString(); return; }
+    std::string line;
+    auto setI = [](const char* v, int* out) { if (v) *out = int(std::strtol(v, nullptr, 10)); };
+    auto setF = [](const char* v, float* out) { if (v) *out = std::strtof(v, nullptr); };
+    auto setD = [](const char* v, double* out) { if (v) *out = std::strtod(v, nullptr); };
+    auto setB = [](const char* v, bool* out) { if (v) *out = std::strtol(v, nullptr, 10) != 0; };
+    while (std::getline(f, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string k = line.substr(0, eq);
+        const char* v = line.c_str() + eq + 1;
+        int i = 0; float fl = 0; double db = 0; bool b = false;
+        if (k=="dark") { setB(v,&b); dark_=b; }
+        else if (k=="scale") { setF(v,&fl); uiScale_=clampf(fl,.8f,1.4f); }
+        else if (k=="opacity") { setF(v,&fl); opacity_=clampf(fl,.5f,1.f); }
+        else if (k=="dock") { setI(v,&i); dock_=clampf(i,0,2); }
+        else if (k=="accent") { setI(v,&i); accentIdx_=clampf(i,0,5);
+            static const uint32_t pal[] = { rgba(0x4c,0xd9,0xc8), rgba(0x5b,0x9c,0xff), rgba(0xb9,0x8c,0xff),
+                                            rgba(0xf5,0x76,0x7e), rgba(0xff,0xc7,0x4d), rgba(0x63,0xd6,0x8f) };
+            g_accent = pal[accentIdx_]; }   // accent must NOT override the pen colour
+        else if (k=="penColor") { setI(v,&i); penColor_ = (i>=0 && i<7) ? i : -1; }
+        else if (k=="width") { setF(v,&fl); width_=clampf(fl,1.f,12.f); }
+        else if (k=="bgStyle") { setI(v,&i); bgStyle_=clampf(i,0,2); }
+        else if (k=="bgColor") { setI(v,&i); bgColor_=clampf(i,0,5); }
+        else if (k=="smart") setB(v,&smartDraw_);
+        else if (k=="palm") setB(v,&palmErase_);
+        else if (k=="pspeed") setB(v,&penSpeedErase_);
+        else if (k=="pressure") setB(v,&pressure_);
+        else if (k=="topmost") setB(v,&topmost_);
+        else if (k=="clickThrough") setB(v,&clickThrough_);
+        else if (k=="lang") { setI(v,&i); g_lang = (i==1) ? LANG_EN : LANG_ZH; }
+        else if (k=="autostart") setB(v,&autostart_);
+        else if (k=="eraseMode") { setI(v,&i); eraseMode_=clampf(i,0,1); }
+        else if (k=="eraseSize") { setI(v,&i); eraseSize_=clampf(i,0,2); }
+        else if (k=="selectMode") { setI(v,&i); selectMode_=clampf(i,0,2); }
+        else if (k=="shape") { setI(v,&i); shape_=ShapeKind(clampf(i,0,4)); }
+        else if (k=="tool") { setI(v,&i); if (i>=0 && i<T_COUNT) tool_=Tool(i); }
+        else if (k=="toolbarX") { setF(v,&fl); toolbarX_=fl; }
+        else if (k=="toolbarY") { setF(v,&fl); toolbarY_=fl; }
+        else if (k=="timerMode") { setI(v,&i); timerMode_=clampf(i,0,2); }
+        else if (k=="timerDuration") { setD(v,&db); timerDuration_=double(clampf(float(db),60.f,86399.f)); }
+        else if (k=="spinH") { setI(v,&i); spinH_=clampf(i,0,23); }
+        else if (k=="spinM") { setI(v,&i); spinM_=clampf(i,0,59); }
+        else if (k=="spinS") { setI(v,&i); spinS_=clampf(i,0,59); }
+    }
+    // Keep the wheel picker consistent with the restored duration if the file
+    // was hand-edited or came from an older version.
+    // Only an EXPLICIT user choice may override the default red pen. The old
+    // cfg stored "color=" on every write (and accent restore also forced
+    // color_), so simply upgrading the app kept the previous teal colour ->
+    // "default pen is not red". Old "color=" lines are deliberately ignored.
+    if (penColor_ >= 0 && penColor_ < 7) color_ = kPalette[penColor_];
+    if (timerDuration_ > 0) {
+        int iv = int(timerDuration_);
+        spinH_ = iv/3600; spinM_ = (iv/60)%60; spinS_ = iv%60;
+    }
+    // Re-assert the OS login entry to match the restored config (e.g. if the
+    // user deleted the Run key / .desktop file while the app was closed).
+    if (autostart_) plat_->setAutoStart(true);
+    else if (plat_->autoStart()) plat_->setAutoStart(false);
+    cfgSig_ = configString();
+}
 } // namespace ft

@@ -19,11 +19,22 @@ static const uint32_t kAccent2 = rgba(0x5b, 0x9c, 0xff);
 
 // All labels use one baseline rule so text never sits high/low across panels or scales.
 static float centerY(float y, float h, const Font& f, float scale) { return y + (h - f.px * scale) * .5f; }
+// Vertical origin that puts the VISIBLE INK centre of the rasterized system
+// font at (y + h/2). centerY() uses the nominal px / glyph box, whose ascender
+// padding differs per font -> every label sits a few pixels too low.
+static float inkTextY(float y, float h, const char* t, const Font& f, float scale) {
+    int px = std::max(6, int(std::lround(f.px * scale)));
+    float ix0=0, iy0=0, ix1=0, iy1=0;
+    if (!textInkBox(t, px, &ix0, &iy0, &ix1, &iy1)) return centerY(y, h, f, scale);
+    return y + h*.5f - (iy0 + iy1)*.5f;
+}
+static float inkTextX(float x, float w, const char* t, const Font& f, float scale) {
+    int px = std::max(6, int(std::lround(f.px * scale)));
+    float ix0=0, iy0=0, ix1=0, iy1=0;
+    if (!textInkBox(t, px, &ix0, &iy0, &ix1, &iy1)) return x + w*.5f;
+    return x + w*.5f - (ix0 + ix1)*.5f;
+}
 
-static const uint32_t kPalette[] = {
-    rgba(0x4c,0xd9,0xc8), rgba(0x5b,0x9c,0xff), rgba(0xf5,0x76,0x7e),
-    rgba(0xff,0xc7,0x4d), rgba(0xb9,0x8c,0xff), rgba(0x28,0x2c,0x34), rgba(0xff,0xff,0xff)
-};
 
 // ---------------- vector icons ----------------
 void App::drawIcon(Painter& p, int icon, float cx, float cy, float s, uint32_t c) {
@@ -49,7 +60,8 @@ void App::drawIcon(Painter& p, int icon, float cx, float cy, float s, uint32_t c
 void App::drawButton(Painter& p, FRect r, const char* label, uint32_t fg, uint32_t bg, bool active) {
     p.fillRound(r.x, r.y, r.w, r.h, 8.f, bg);
     if (active) p.strokeRound(r.x, r.y, r.w, r.h, 8.f, 1.f, withA(kAccent, 180));
-    p.text(r.x + (r.w - p.textW(label)) * .5f, centerY(r.y, r.h, kFontSmall, 1.f), label, fg);
+    p.text(inkTextX(r.x, r.w, label, kFontSmall, 1.f),
+           inkTextY(r.y, r.h, label, kFontSmall, 1.f), label, fg);
 }
 void App::drawToggle(Painter& p, float x, float y, bool on, int id) {
     FRect r = {x, y, 40, 21}; pushHit(r, id, 0);
@@ -70,22 +82,6 @@ void App::drawSlider(Painter& p, float x, float y, float w, float v, int id, con
 // ---------------- floating chrome ----------------
 // In float / desktop mode the ONLY visible chrome is the floating toolbar.
 // A tiny "back to floating" pill appears when a board or slide canvas is open.
-void App::drawTopBar(Painter& p) {
-    if (mode_ != M_BOARD && mode_ != M_SLIDES) return;
-    float s = uiScale_;
-    float w = 168*s, h = 38*s, x = 18*s, y = 16*s;
-    uint8_t a = 235;
-    p.fillRound(x+2, y+4, w, h, 12*s, rgba(0,0,0,60));
-    p.fillRound(x, y, w, h, 12*s, rgba(0x21,0x24,0x2b,a));
-    p.strokeRound(x, y, w, h, 12*s, 1.f, rgba(0x4a,0x51,0x5e,a));
-    pushHit({x, y, w, h}, H_BACK_FLOAT, 0);
-    if (hover_ == H_BACK_FLOAT) p.glow(x+20*s, y+h*.5f, 30*s, withA(kAccent, 30));
-    p.text(x+12*s, y+8*s, "‹", kAccent, kFontLarge, 1.15f);
-    p.fillRound(x+38*s, y+9*s, 20*s, 20*s, 6*s, kAccent);
-    p.line(x+43*s, y+25*s, x+51*s, y+15*s, 2.f*s, rgba(0x12,0x2a,0x2c));
-    const char* lab = T("返回悬浮", "Back to float");
-    p.text(x+66*s, centerY(y, h, kFontLarge, .85f), lab, theme(kWhite, rgba(0x1e,0x26,0x32)), kFontLarge, .85f);
-}
 
 // ---------------- popovers (opened by double-clicking Pen / Eraser) ----------------
 static void panelChrome(Painter& p, float x, float y, float w, float h, float s, uint32_t panel, uint32_t border) {
@@ -101,20 +97,29 @@ void App::drawPenPanel(Painter& p, float x, float y) {
     float cw = 38*s, step = 42*s;
     p.text(x+14*s, y+12*s, T("笔型","Pen type"), kSub);
     for (int i = 0; i < 5; ++i) {
-        FRect r = {x+14*s+i*step, y+34*s, cw, 34*s};
+        FRect r = {x+14*s+i*step, y+34*s, cw, 48*s};   // taller: icon above name
         pushHit(r, H_PEN_TYPE, pens[i]);
         bool on = tool_ == pens[i] || (pens[i]==T_SHAPE && tool_==T_SHAPE);
         if (on) p.fillRound(r.x, r.y, r.w, r.h, 8*s, withA(kAccent, 60));
         else if (hover_ == H_PEN_TYPE && hoverVal_ == pens[i]) p.fillRound(r.x, r.y, r.w, r.h, 8*s, kBarHi);
-        drawIcon(p, pens[i], r.x+r.w*.5f, r.y+15*s, 17*s, on ? kAccent : rgba(0xc8,0xd1,0xde));
+        drawIcon(p, pens[i], r.x+r.w*.5f, r.y+15*s, 17*s, on ? kAccent : theme(rgba(0xc8,0xd1,0xde), rgba(0x4a,0x55,0x66)));
+        // Exact ink-box centred name (same rule as the main toolbar).
+        const char* nm = T(pz[i], pe[i]);
+        int px = std::max(8, int(std::lround(kFontSmall.px * .82f)));
+        float ts = float(px) / float(kFontSmall.px);
+        float tw = p.textW(nm, kFontSmall, ts);
+        float ix0=0, iy0=0, ix1=tw, iy1=0;
+        textInkBox(nm, px, &ix0, &iy0, &ix1, &iy1);
+        p.text(r.x + r.w*.5f - (ix0+ix1)*.5f, r.y + 38*s - (iy0+iy1)*.5f,
+               nm, on ? kAccent : kSub, kFontSmall, ts);
     }
     // thickness
-    p.text(x+14*s, y+78*s, T("粗细","Size"), kSub);
-    drawSlider(p, x+14*s, y+102*s, 198*s, (width_ - 1.f)/11.f, H_WIDTH, "");
+    p.text(x+14*s, y+92*s, T("粗细","Size"), kSub);
+    drawSlider(p, x+14*s, y+116*s, 198*s, (width_ - 1.f)/11.f, H_WIDTH, "");
     // colours
-    p.text(x+14*s, y+126*s, T("颜色","Color"), kSub);
+    p.text(x+14*s, y+140*s, T("颜色","Color"), kSub);
     for (int i = 0; i < 7; ++i) {
-        float cx = x+26*s+i*30*s, cy = y+164*s;
+        float cx = x+26*s+i*30*s, cy = y+178*s;
         FRect r = {cx-13*s, cy-13*s, 26*s, 26*s}; pushHit(r, H_COLOR, i);
         if (color_ == kPalette[i]) { p.fillRound(r.x,r.y,r.w,r.h,13*s,withA(kPalette[i],60)); p.strokeRound(r.x,r.y,r.w,r.h,13*s,1.6f*s,kPalette[i]); }
         else if (hover_ == H_COLOR && hoverVal_ == i) p.glow(cx,cy,20*s,withA(kPalette[i],70));
@@ -122,10 +127,10 @@ void App::drawPenPanel(Painter& p, float x, float y) {
         if (i == 5 || i == 6) p.strokeCircle(cx,cy,9*s,1.f,withA(kSub,180));
     }
     // shapes
-    p.text(x+14*s, y+190*s, T("形状","Shapes"), kSub);
+    p.text(x+14*s, y+204*s, T("形状","Shapes"), kSub);
     const int shapes[] = {S_LINE, S_RECT, S_ELLIPSE, S_ARROW, S_SMART};
     for (int i = 0; i < 5; ++i) {
-        FRect r = {x+14*s+i*42*s, y+212*s, 36*s, 26*s}; pushHit(r, H_SHAPE, shapes[i]);
+        FRect r = {x+14*s+i*42*s, y+226*s, 36*s, 26*s}; pushHit(r, H_SHAPE, shapes[i]);
         bool on = shape_ == shapes[i] && tool_ == T_SHAPE;
         if (on) p.fillRound(r.x,r.y,r.w,r.h,6*s,withA(kAccent,60));
         else if (hover_ == H_SHAPE && hoverVal_ == shapes[i]) p.fillRound(r.x,r.y,r.w,r.h,6*s,kBarHi);
@@ -139,10 +144,10 @@ void App::drawPenPanel(Painter& p, float x, float y) {
         else { for (int j=0;j<4;++j) { float a=1.5707963f*j; p.line(cx,cy,cx+std::cos(a)*6*k,cy+std::sin(a)*6*k,1.6f*k,ic); } p.fillCircle(cx,cy,1.8f*k,ic); }
     }
     // canvas style
-    p.text(x+14*s, y+246*s, T("画布","Canvas"), kSub);
+    p.text(x+14*s, y+260*s, T("画布","Canvas"), kSub);
     const char* bz[] = {"点","格","纯"}; const char* be[] = {"·","#","□"};
     for (int i = 0; i < 3; ++i) {
-        FRect r = {x+14*s+i*48*s, y+268*s, 42*s, 26*s}; pushHit(r, H_BG, i);
+        FRect r = {x+14*s+i*48*s, y+282*s, 42*s, 26*s}; pushHit(r, H_BG, i);
         if (bgStyle_==i) p.fillRound(r.x,r.y,r.w,r.h,6*s,withA(kAccent,60));
         p.text(r.x+(r.w-p.textW(T(bz[i],be[i])))*.5f, centerY(r.y,r.h,kFontSmall,1.f), T(bz[i],be[i]), bgStyle_==i?kAccent:kSub);
     }
@@ -150,43 +155,217 @@ void App::drawPenPanel(Painter& p, float x, float y) {
 void App::drawEraserPanel(Painter& p, float x, float y) {
     float s = uiScale_;
     p.text(x+14*s, y+12*s, T("擦除方式","Eraser mode"), kSub);
-    const char* mz[] = {"区域擦除","笔画橡皮擦"};
-    const char* me[] = {"Area erase","Stroke eraser"};
-    for (int i = 0; i < 2; ++i) {
-        FRect r = {x+14*s, y+34*s+i*36*s, 198*s, 30*s}; pushHit(r, H_ERASE_MODE, i);
-        bool on = eraseMode_==i;
+    const char* mz[] = {"区域擦除","普通橡皮","笔画橡皮擦"};
+    const char* me[] = {"Area erase","Normal eraser","Stroke eraser"};
+    const int modes[] = {0, 2, 1};
+    static const int eicons[] = {4, 6, 0};   // area / normal eraser / stroke eraser
+    for (int i = 0; i < 3; ++i) {
+        FRect r = {x+14*s, y+34*s+i*36*s, 198*s, 30*s}; pushHit(r, H_ERASE_MODE, modes[i]);
+        bool on = eraseMode_==modes[i];
         p.fillRound(r.x,r.y,r.w,r.h,8*s,on?withA(kAccent,60):theme(rgba(0x33,0x38,0x42),rgba(0xe9,0xee,0xf6)));
         if (on) p.strokeRound(r.x,r.y,r.w,r.h,8*s,1.2f*s,kAccent);
-        drawButton(p, {r.x,r.y,r.w,r.h}, T(mz[i],me[i]), on?kAccent:theme(kWhite,rgba(0x1e,0x26,0x32)), rgba(0,0,0,0), false);
-        if (hover_==H_ERASE_MODE && hoverVal_==i) p.glow(r.x+r.w*.5f,r.y+r.h*.5f,40*s,withA(kAccent,22));
+        drawIcon(p, eicons[i], r.x+18*s, r.y+r.h*.5f, 15*s, on?kAccent:kSub);
+        drawButton(p, {r.x,r.y,r.w,r.h}, T(mz[i],me[i]),
+                   on?kAccent:theme(kWhite,rgba(0x1e,0x26,0x32)), rgba(0,0,0,0), false);
+        if (hover_==H_ERASE_MODE && hoverVal_==modes[i]) p.glow(r.x+r.w*.5f,r.y+r.h*.5f,40*s,withA(kAccent,22));
     }
-    p.text(x+14*s, y+116*s, T("橡皮大小","Eraser size"), kSub);
+    p.text(x+14*s, y+152*s, T("橡皮大小","Eraser size"), kSub);
     const char* sz[] = {"小","中","大"}; const char* se[] = {"S","M","L"};
     for (int i = 0; i < 3; ++i) {
-        FRect r = {x+14*s+i*68*s, y+138*s, 62*s, 30*s}; pushHit(r, H_ERASE_SIZE, i);
+        FRect r = {x+14*s+i*68*s, y+174*s, 62*s, 30*s}; pushHit(r, H_ERASE_SIZE, i);
         bool on = eraseSize_==i;
         drawButton(p, r, T(sz[i],se[i]), on?rgba(0x10,0x28,0x2a):theme(kWhite,rgba(0x1e,0x26,0x32)),
                    on?kAccent:theme(rgba(0x33,0x38,0x42),rgba(0xe9,0xee,0xf6)), false);
         if (on) p.strokeRound(r.x,r.y,r.w,r.h,8.f,1.2f*s,kAccent);
     }
-    FRect rc = {x+14*s, y+184*s, 198*s, 34*s};
+    FRect rc = {x+14*s, y+220*s, 198*s, 34*s};
     pushHit(rc, H_CLEAR_ALL, 0);
     p.fillRound(rc.x,rc.y,rc.w,rc.h,8*s,withA(rgba(0xf5,0x76,0x7e), hover_==H_CLEAR_ALL?70:38));
     p.strokeRound(rc.x,rc.y,rc.w,rc.h,8*s,1.f,withA(rgba(0xf5,0x76,0x7e),180));
     p.text(rc.x+(rc.w-p.textW(T("全部清除","Clear all")))*.5f, centerY(rc.y,rc.h,kFontSmall,1.f),
            T("全部清除","Clear all"), rgba(0xff,0xd9,0xdc));
 }
+// ---- select tool detail panel (double-click the Select button) ----
+void App::drawSelectPanel(Painter& p, float x, float y) {
+    float s = uiScale_;
+    p.text(x+14*s, y+12*s, T("选择模式","Select mode"), kSub);
+    const char* mz[] = {"操作后方界面","移动笔迹","选择笔迹"};
+    const char* me[] = {"Operate behind","Move ink","Select ink"};
+    bool board = mode_ == M_BOARD;
+    for (int i = 0; i < 3; ++i) {
+        FRect r = {x+14*s, y+34*s+i*40*s, 198*s, 32*s};
+        bool disabled = (i==0 && board);          // whiteboard has no "behind" app
+        pushHit(r, H_SELECT_MODE, i);
+        bool on = selectMode_==i;
+        if (on) p.fillRound(r.x,r.y,r.w,r.h,8*s,withA(kAccent, disabled?26:60));
+        else if (hover_==H_SELECT_MODE && hoverVal_==i && !disabled)
+            p.fillRound(r.x,r.y,r.w,r.h,8*s,kBarHi);
+        if (on) p.strokeRound(r.x,r.y,r.w,r.h,8*s,1.2f*s,withA(kAccent, disabled?90:255));
+        const char* lab = (i==0 && board) ? T("操作后方界面 · 白板无","Operate behind · n/a on board")
+                                          : T(mz[i],me[i]);
+        drawButton(p, r, lab, disabled ? kSub : (on ? kAccent : theme(kWhite,rgba(0x1e,0x26,0x32))),
+                   rgba(0,0,0,0), false);
+    }
+    const char* hint = selectMode_==0 ? T("点击可穿透到后方程序","Clicks reach the app behind")
+                     : selectMode_==1 ? T("拖动笔迹即可移动","Drag a stroke to move it")
+                                      : T("点选或框选笔迹","Click or drag to select strokes");
+    p.text(x+14*s, y+166*s, hint, kSub, kFontSmall, .82f);
+    if (selectMode_==2 && !selected_.empty()) {
+        char n[48]; snprintf(n, sizeof(n), T("已选择 %d 笔","%d selected"), int(selected_.size()));
+        p.text(x+14*s, y+190*s, n, kAccent, kFontSmall, .9f);
+    }
+}
+bool App::selectionBounds(float* x0, float* y0, float* x1, float* y1) {
+    if (selected_.empty()) return false;
+    float a=1e9f, b=-1e9f, c=1e9f, d=-1e9f;
+    bool board = mode_ == M_BOARD;
+    auto X = [&](float v) { return board ? vx(v) : v; };
+    auto Y = [&](float v) { return board ? vy(v) : v; };
+    int sc = mode_ == M_BOARD ? 1 : (mode_ == M_SLIDES ? 2 : 0);
+    for (int idx : selected_) {
+        if (idx < 0 || size_t(idx) >= strokes_.size()) continue;
+        const Stroke& st = strokes_[idx];
+        if (st.page != page_ || st.scene != sc || st.pts.empty()) continue;
+        for (const InkPoint& q : st.pts) {
+            a = std::min(a, X(q.x)); b = std::max(b, X(q.x));
+            c = std::min(c, Y(q.y)); d = std::max(d, Y(q.y));
+        }
+    }
+    if (b < a) return false;
+    *x0=a; *y0=c; *x1=b; *y1=d; return true;
+}
+// Follow-the-pointer ERASER BLOCK for the normal eraser (Seewo-style cursor).
+// An angled two-tone rubber: rounded capsule outline, blue body, white tip,
+// its size follows the S/M/L eraser radius.
+void App::drawEraserCursor(Painter& p) {
+    if (tool_ != T_ERASE || eraseMode_ != 2 || timerFull_ || mx_ < 0 || my_ < 0) return;
+    float s = uiScale_;
+    static const float kRad[] = { 8.f, 18.f, 34.f };
+    float r = kRad[eraseSize_] * s;
+    float w = r * 2.3f, h = r * 1.45f;
+    const float ang = -0.42f, ca = std::cos(ang), sa = std::sin(ang);
+    auto pt = [&](float u, float v, float& x, float& y) {
+        x = mx_ + u*ca - v*sa; y = my_ + u*sa + v*ca;
+    };
+    // soft body fill via parallel capsule rows (max-blend avoids self-darkening)
+    p.setMaxBlend(true);
+    const int N = 12;
+    for (int k = 0; k < N; ++k) {
+        float v = -h*.5f + (k + .5f) * h / N;
+        float xa,ya,xb,yb; pt(-w*.5f, v, xa,ya); pt(w*.5f, v, xb,yb);
+        uint32_t col = v < 0 ? rgba(0x5b,0x9c,0xff,150) : rgba(0xf4,0xf8,0xff,205);
+        p.line(xa,ya,xb,yb,h/N + 1.f, col);
+    }
+    p.setMaxBlend(false);
+    // outline
+    float c[4][2];
+    pt(-w*.5f,-h*.5f,c[0][0],c[0][1]); pt(w*.5f,-h*.5f,c[1][0],c[1][1]);
+    pt(w*.5f,h*.5f,c[2][0],c[2][1]);   pt(-w*.5f,h*.5f,c[3][0],c[3][1]);
+    uint32_t edge = rgba(0x21,0x26,0x30,225);
+    for (int i=0;i<4;++i) {
+        int j=(i+1)%4;
+        p.line(c[i][0],c[i][1],c[j][0],c[j][1],2.2f*s,edge);
+    }
+    // the rubber's colour split line
+    float xa,ya,xb,yb; pt(-w*.5f,0,xa,ya); pt(w*.5f,0,xb,yb);
+    p.line(xa,ya,xb,yb,1.6f*s,rgba(0x21,0x26,0x30,150));
+    // crisp centre dot = actual erase point
+    p.fillCircle(mx_, my_, 1.8f*s, rgba(0x21,0x26,0x30,220));
+}
+// Floating context toolbar for the current ink selection.
+void App::drawSelectionToolbar(Painter& p, float x0, float y0, float x1, float y1) {
+    float s = uiScale_;
+    struct B { int id; int icon; const char* zh; const char* en; };
+    static const B bs[] = {{H_SEL_MOVE,0,"移动","Move"}, {H_SEL_CLONE,202,"克隆","Clone"},
+                           {H_SEL_RESIZE,207,"调整大小","Resize"}, {H_SEL_COLOR,16,"颜色","Color"},
+                           {H_SEL_DELETE,9,"删除","Delete"}};
+    const int N = 5;
+    float bw = 46*s, bh = 46*s, gap = 4*s;
+    float tw = N*bw + (N-1)*gap + 12*s;
+    float tx = clampf((x0+x1)*.5f - tw*.5f, 8*s, std::max(8*s, W_-tw-8*s));
+    float ty = y0 - 62*s;
+    if (ty < 8*s) ty = y1 + 12*s;
+    ty = clampf(ty, 8*s, std::max(8*s, H_-bh-16*s));
+    p.fillRound(tx, ty, tw, bh+8*s, 12*s, theme(rgba(0x2a,0x2e,0x36,250),rgba(0xf8,0xfa,0xfe,250)));
+    p.strokeRound(tx, ty, tw, bh+8*s, 12*s, 1.f, theme(rgba(0x4a,0x51,0x5e),rgba(0xd8,0xe0,0xeb)));
+    for (int i=0;i<N;++i) {
+        FRect r = {tx+6*s+i*(bw+gap), ty+4*s, bw, bh};
+        pushHit(r, bs[i].id, 0);
+        bool on = (bs[i].id==H_SEL_COLOR && selColorOpen_) || (bs[i].id==H_SEL_RESIZE && resizeHandle_>=0);
+        if (on) p.fillRound(r.x,r.y,r.w,r.h,9*s,withA(kAccent,52));
+        else if (hover_==bs[i].id) p.fillRound(r.x,r.y,r.w,r.h,9*s,kBarHi);
+        if (on) p.strokeRound(r.x,r.y,r.w,r.h,9*s,1.2f*s,kAccent);
+        uint32_t ic = bs[i].id==H_SEL_DELETE ? rgba(0xf5,0x76,0x7e) : (on?kAccent:theme(rgba(0xc8,0xd1,0xde),rgba(0x4a,0x55,0x66)));
+        drawIcon(p, bs[i].icon, r.x+bw*.5f, r.y+17*s, 17*s, ic);
+        const char* lab = T(bs[i].zh,bs[i].en);
+        int px = std::max(8, int(std::lround(kFontSmall.px*s)));
+        float ts = float(px)/float(kFontSmall.px);
+        float lw = p.textW(lab, kFontSmall, ts);
+        if (lw > bw-4*s) { px=std::max(8,int(px*(bw-4*s)/lw)); ts=float(px)/float(kFontSmall.px); lw=p.textW(lab,kFontSmall,ts); }
+        float ix0=0,iy0=0,ix1=lw,iy1=0;
+        textInkBox(lab,px,&ix0,&iy0,&ix1,&iy1);
+        p.text(r.x+bw*.5f-(ix0+ix1)*.5f, r.y+38*s-(iy0+iy1)*.5f, lab, on?kAccent:kSub, kFontSmall, ts);
+    }
+    // colour popover under the toolbar
+    if (selColorOpen_) {
+        float cw = 7*30*s + 16*s, chh = 44*s;
+        float cx = clampf(tx, 8*s, std::max(8*s,W_-cw-8*s));
+        float cy = clampf(ty+bh+14*s, 8*s, std::max(8*s,H_-chh-8*s));
+        p.fillRound(cx,cy,cw,chh,10*s,theme(rgba(0x26,0x29,0x31,246),rgba(0xfb,0xfc,0xff,246)));
+        p.strokeRound(cx,cy,cw,chh,10*s,1.f,theme(rgba(0x45,0x4c,0x58),rgba(0xd8,0xe0,0xeb)));
+        for (int i=0;i<7;++i) {
+            float px=cx+8*s+15*s+i*30*s, py=cy+chh*.5f;
+            FRect r={px-13*s,py-13*s,26*s,26*s}; pushHit(r,H_SEL_COLOR_PICK,i);
+            if (hover_==H_SEL_COLOR_PICK && hoverVal_==i) p.glow(px,py,20*s,withA(kPalette[i],70));
+            p.fillCircle(px,py,9*s,kPalette[i]);
+            if (i==5||i==6) p.strokeCircle(px,py,9*s,1.f,withA(kSub,180));
+        }
+    }
+}
+void App::drawSelection(Painter& p) {
+    float x0,y0,x1,y1;
+    if (!selectionBounds(&x0,&y0,&x1,&y1)) return;
+    float s = uiScale_;
+    float pad = 8*s;
+    float bx=x0-pad, by=y0-pad, bw=x1-x0+2*pad, bh=y1-y0+2*pad;
+    p.strokeRound(bx,by,bw,bh,8*s,1.5f*s,withA(kAccent,210));
+    // four corner resize handles (drag to scale the whole selection)
+    float hx[4]={bx,bx+bw,bx+bw,bx}, hy[4]={by,by,by+bh,by+bh};
+    for (int k=0;k<4;++k) {
+        FRect r={hx[k]-8*s,hy[k]-8*s,16*s,16*s};
+        pushHit(r,H_SEL_HANDLE,k);
+        bool active = resizeHandle_==k;
+        p.fillRound(hx[k]-4*s,hy[k]-4*s,8*s,8*s,3*s,active?kAccent:theme(kWhite,rgba(0x1e,0x26,0x32)));
+        p.strokeRound(hx[k]-4*s,hy[k]-4*s,8*s,8*s,3*s,1.2f*s,kAccent);
+    }
+    // ghost frames for individually selected strokes
+    for (int idx : selected_) {
+        if (idx<0 || size_t(idx)>=strokes_.size()) continue;
+        const Stroke& st=strokes_[idx];
+        if (st.pts.empty()) continue;
+        bool board=mode_==M_BOARD;
+        auto X=[&](float v){return board?vx(v):v;}; auto Y=[&](float v){return board?vy(v):v;};
+        float a=1e9f,b=-1e9f,c=1e9f,d=-1e9f;
+        for (const InkPoint& q: st.pts){a=std::min(a,X(q.x));b=std::max(b,X(q.x));c=std::min(c,Y(q.y));d=std::max(d,Y(q.y));}
+        if (b>a) p.strokeRound(a-3*s,c-3*s,b-a+6*s,d-c+6*s,5*s,1.f,withA(kAccent,110));
+    }
+    drawSelectionToolbar(p,x0,y0,x1,y1);
+}
+
 void App::drawPopover(Painter& p) {
     if (popover_ == 0 || collapsed_ || clickThrough_) return;
     float s = uiScale_;
-    float w = 226*s, h = popover_==1 ? 306*s : 230*s;
+    float w = 226*s;
+    float h = popover_==1 ? 322*s : (popover_==2 ? 266*s : (popover_==3 ? 224*s : 230*s));
     float x = clampf(toolbarX_ + toolbarW_*.5f - w*.5f, 8*s, std::max(8*s, W_-w-8*s));
     float y = toolbarY_ - h - 12*s;
     if (y < 8*s) y = toolbarY_ + toolbarH_ + 12*s;
     y = clampf(y, 8*s, std::max(8*s, H_-h-8*s));
     uint32_t panel = theme(rgba(0x26,0x29,0x31,246), rgba(0x2b,0x30,0x3a,238));
     panelChrome(p, x, y, w, h, s, panel, theme(rgba(0x45,0x4c,0x58),rgba(0x50,0x58,0x66)));
-    if (popover_==1) drawPenPanel(p,x,y); else drawEraserPanel(p,x,y);
+    if (popover_==1) drawPenPanel(p,x,y);
+    else if (popover_==2) drawEraserPanel(p,x,y);
+    else if (popover_==3) drawSelectPanel(p,x,y);
     // close affordance
     FRect cr = {x+w-30*s, y+8*s, 22*s, 22*s}; pushHit(cr, H_CLOSE_PANEL, 0);
     drawIcon(p, 201, cr.x+11*s, cr.y+11*s, 11*s, kSub);
@@ -257,7 +436,7 @@ void App::drawToolbar(Painter& p) {
         bool on = (id == H_PEN_BTN && (popover_ == 1 ||
                    (tool_ >= T_SOFT && tool_ <= T_SHAPE))) ||
                   (id == H_ERASE_BTN && (popover_ == 2 || tool_ == T_ERASE)) ||
-                  (id == H_TOOL+T_SELECT && tool_ == T_SELECT) ||
+                  (id == H_TOOL+T_SELECT && (tool_ == T_SELECT || popover_ == 3)) ||
                   (id == H_TOOL+T_BOARD && mode_ == M_BOARD) ||
                   (id == H_TOOL+T_MORE && more_);
         bool hv = hover_ == id;
@@ -297,37 +476,45 @@ void App::drawToolbar(Painter& p) {
 void App::drawPageCtl(Painter& p, float alpha) {
     if (mode_ != M_SLIDES) return;
     float s = uiScale_;
-    float w = 194*s, h = 62*s, x = W_ - w - 22*s, y = H_ - h - 96*s;
+    // ONE shared container for "End slideshow" + page turns, pinned to the very
+    // bottom on the right; its bottom edge matches the (auto-docked) main
+    // toolbar so the two read as one aligned row. No separate "+" page card.
+    // Same height / same y as the auto-docked main toolbar: top and bottom
+    // edges line up exactly instead of two mismatched floating cards.
+    float w = 244*s, h = 70*s;
+    float x = W_ - w - 16*s, y = H_ - h - 12*s;
     uint8_t a = uint8_t(245*alpha);
-    p.fillRound(x, y, w, h, 15*s, rgba(0x21,0x24,0x2b,a));
-    p.strokeRound(x, y, w, h, 15*s, 1.f, rgba(0x4a,0x51,0x5e,a));
-    FRect r1 = {x+6*s, y+8*s, 42*s, 46*s}, r2 = {x+w-48*s, y+8*s, 42*s, 46*s};
-    FRect ra = {x+w-48*s, y-34*s, 42*s, 28*s};
-    // "End slideshow" sits right next to the page-turn keys (not in More).
-    FRect re = {x-96*s, y+8*s, 88*s, 46*s};
-    pushHit(r1, H_PREV, 0); pushHit(r2, H_NEXT, 0); pushHit(ra, H_PAGEADD, 0);
-    if (alpha > .35f) pushHit(re, H_PPT_EXIT, 0);
-    if (hover_ == H_PREV || hover_ == H_NEXT || hover_ == H_PAGEADD || hover_ == H_PPT_EXIT)
-        p.glow(mx_, my_, 30*s, withA(kAccent, uint8_t(26*alpha)));
-    p.fillRound(re.x, re.y, re.w, re.h, 12*s, rgba(0x21,0x24,0x2b,a));
-    p.strokeRound(re.x, re.y, re.w, re.h, 12*s, 1.f, rgba(0x4a,0x51,0x5e,a));
-    if (hover_ == H_PPT_EXIT) p.fillRound(re.x+2*s, re.y+2*s, re.w-4*s, re.h-4*s, 10*s, withA(kAccent, 40));
-    drawIcon(p, 209, re.x+22*s, re.y+16*s, 19*s, rgba(0xf2,0xf6,0xfb,a));
-    {
-        const char* el = T("退出放映", "End show");
-        float ew = p.textW(el, kFontSmall, .82f);
-        float ix0=0, iy0=0, ix1=ew, iy1=0;
-        textInkBox(el, std::max(8, int(std::lround(kFontSmall.px*.82f))), &ix0, &iy0, &ix1, &iy1);
-        p.text(re.x + (re.w - (ix0+ix1))*.5f - ix0, re.y + 33*s - (iy0+iy1)*.5f,
-               el, rgba(0xf2,0xf6,0xfb,a), kFontSmall, .82f);
+    p.fillRound(x, y, w, h, 14*s, rgba(0x21,0x24,0x2b,a));
+    p.strokeRound(x, y, w, h, 14*s, 1.f, rgba(0x4a,0x51,0x5e,a));
+    const float by = y + (h - 44*s)*.5f, bh = 44*s;
+    FRect re = {x+5*s, by, 78*s, bh};                 // end slideshow
+    FRect r1 = {x+88*s, by, 32*s, bh};                // previous
+    FRect r2 = {x+w-37*s, by, 32*s, bh};              // next
+    if (alpha > .35f) {
+        pushHit(re, H_PPT_EXIT, 0); pushHit(r1, H_PREV, 0); pushHit(r2, H_NEXT, 0);
     }
-    p.text(r1.x + 15*s, centerY(r1.y, r1.h, kFontLarge, 1.3f), "‹", rgba(0xff,0xff,0xff,a), kFontLarge, 1.3f);
-    p.text(r2.x + 15*s, centerY(r2.y, r2.h, kFontLarge, 1.3f), "›", rgba(0xff,0xff,0xff,a), kFontLarge, 1.3f);
+    if (hover_ == H_PREV || hover_ == H_NEXT || hover_ == H_PPT_EXIT)
+        p.glow(mx_, my_, 30*s, withA(kAccent, uint8_t(26*alpha)));
+    if (hover_ == H_PPT_EXIT) p.fillRound(re.x+2*s, re.y+2*s, re.w-4*s, re.h-4*s, 10*s, withA(kAccent, 40));
+    // divider between the exit action and the page turns
+    p.fillRect(int(x+85*s), int(by+4*s), 1, int(bh-8*s), rgba(0x4a,0x51,0x5e,a));
+    drawIcon(p, 209, re.x+re.w*.5f, re.y+14*s, 19*s, rgba(0xf2,0xf6,0xfb,a));
+    auto inkText = [&](const char* t, float cx, float cy, float sc, uint32_t col,
+                       const Font& f = kFontSmall) {
+        int px = std::max(6, int(std::lround(f.px * sc)));
+        float ts = float(px) / float(f.px);
+        float iw = p.textW(t, f, ts);
+        float ix0=0, iy0=0, ix1=iw, iy1=0;
+        textInkBox(t, px, &ix0, &iy0, &ix1, &iy1);
+        p.text(cx - (ix0+ix1)*.5f, cy - (iy0+iy1)*.5f, t, col, f, ts);
+    };
+    inkText(T("退出放映","End show"), re.x+re.w*.5f, re.y+34*s, .82f, rgba(0xf2,0xf6,0xfb,a));
+    inkText("‹", r1.x+16*s, by+bh*.5f, 1.3f, rgba(0xff,0xff,0xff,a), kFontLarge);
+    inkText("›", r2.x+16*s, by+bh*.5f, 1.3f, rgba(0xff,0xff,0xff,a), kFontLarge);
     char num[32]; snprintf(num, sizeof(num), "%d / %d", page_+1, pageCount_);
-    p.text(x + 64*s, centerY(y+8*s, 26*s, kFontLarge, .95f), num, rgba(0xf2,0xf6,0xfb,a), kFontLarge, .95f);
-    p.text(x + 68*s, centerY(y+34*s, 22*s, kFontSmall, 1.f), T("上一页 / 下一页","Prev / Next"), rgba(0x9e,0xa9,0xb9,a));
-    p.fillRound(ra.x, ra.y, ra.w, ra.h, 8*s, rgba(0x21,0x24,0x2b,a));
-    p.text(ra.x + 14*s, ra.y + 4*s, "+", rgba(0xf2,0xf6,0xfb,a), kFontLarge, 1.05f);
+    float midCX = (r1.x+r1.w + r2.x)*.5f;
+    inkText(num, midCX, by+17*s, .95f, rgba(0xf2,0xf6,0xfb,a));
+    inkText(T("翻页","Turn"), midCX, by+33*s, .82f, rgba(0x9e,0xa9,0xb9,a));
 }
 
 // ---------------- more menu ----------------
@@ -354,78 +541,147 @@ void App::drawMore(Painter& p, float slide) {
         FRect r = {x+8*s, y+36*s+i*33*s, w-16*s, 30*s}; pushHit(r, items[i].id, 0);
         if (hover_ == items[i].id) p.fillRound(r.x, r.y, r.w, r.h, 7*s, theme(rgba(0x3c,0x43,0x4f),rgba(0xe2,0xe9,0xf3)));
         drawIcon(p, items[i].icon, x+26*s, y+51*s+i*33*s, 17*s, kAccent);
-        p.text(x+44*s, centerY(r.y, r.h, kFontLarge, .82f), T(items[i].zh, items[i].en), fg, kFontLarge, .82f);
+        {
+            const char* tt = T(items[i].zh, items[i].en);
+            p.text(x+44*s, inkTextY(r.y, r.h, tt, kFontLarge, .82f), tt, fg, kFontLarge, .82f);
+        }
     }
 }
 
 // ---------------- settings (Fluent 2 cards) ----------------
 void App::drawSettings(Painter& p, float slide) {
     if (slide <= .01f) return;
-    // Rendered into a REAL OS window's framebuffer: coordinates are relative to
-    // its client area, no screen dimming and no fake shadow / fake title bar.
+    // CUSTOM WINDOW: rendered into a dedicated framebuffer of a borderless OS
+    // window. All coordinates here are client-relative (0,0)-(VW,VH), the same
+    // coordinate space as the aux hit table and aux mouse events -> no offset.
     const float VW = float(p.w()), VH = float(p.h());
-    float s = std::min(uiScale_, VW / 342.f);
-    float w = 330*s, h = std::max(560.f*s, VH - 12.f*s);
-    float x = (VW - w)*.5f, y = (VH - h)*.5f;
-    settingsX_ = 0; settingsY_ = 0;
-    uint32_t card = dark_ ? rgba(0x21,0x24,0x2b,246) : rgba(0xfc,0xfd,0xff,246);
+    float s = uiScale_;
+    uint32_t card = theme(rgba(0x21,0x24,0x2b,255), rgba(0xfc,0xfd,0xff,255));
     uint32_t fg = theme(kWhite, rgba(0x1e,0x26,0x32));
-    p.fillRound(x, y, w, h, 16*s, card);
-    p.strokeRound(x, y, w, h, 16*s, 1.f, theme(rgba(0x45,0x4c,0x58),rgba(0xd8,0xe0,0xeb)));
-    p.text(x+20*s, y+16*s, T("设置","Settings"), fg, kFontLarge, 1.25f);
-    FRect cr = {x+w-38*s, y+12*s, 28*s, 28*s}; pushHit(cr, H_CLOSE_PANEL, 0);
-    drawIcon(p, 201, cr.x+14*s, cr.y+14*s, 15*s, kSub);
-    float cy = y + 54*s;
+    p.fillRound(0, 0, VW, VH, 16*s, card);
+    p.strokeRound(0, 0, VW, VH, 16*s, 1.f, theme(rgba(0x45,0x4c,0x58),rgba(0xd8,0xe0,0xeb)));
+    // self-drawn title bar = drag handle
+    const float titleH = 44*s;
+    p.fillRound(1, 1, VW-2, titleH, 15*s, theme(rgba(0x2a,0x2e,0x36,255), rgba(0xf0,0xf4,0xfa,255)));
+    pushHit({0, 0, VW-46*s, titleH}, H_SETTINGS_DRAG, 0);
+    {
+        const char* tt = T("设置","Settings");
+        p.text(18*s, inkTextY(0, titleH, tt, kFontLarge, 1.1f), tt, fg, kFontLarge, 1.1f);
+    }
+    FRect cr = {VW-40*s, (titleH-26*s)*.5f, 26*s, 26*s}; pushHit(cr, H_CLOSE_PANEL, 0);
+    drawIcon(p, 201, cr.x+13*s, cr.y+13*s, 13*s, kSub);
+    // ---- sidebar ----
+    const float sbW = 108*s;
+    p.fillRect(int(sbW), int(titleH), 1, int(VH-titleH), theme(rgba(0x3a,0x40,0x4a),rgba(0xe2,0xe8,0xf1)));
+    static const char* tz[] = {"外观","书写","语言","关于"};
+    static const char* te[] = {"Appearance","Writing","Language","About"};
+    static const int ticons[] = {16, 2, 200, 15};
+    for (int i = 0; i < 4; ++i) {
+        FRect r = {8*s, titleH+12*s+i*40*s, sbW-16*s, 34*s};
+        pushHit(r, H_SETTINGS_TAB, i);
+        bool on = settingsTab_ == i;
+        if (on) p.fillRound(r.x, r.y, r.w, r.h, 9*s, withA(kAccent, 52));
+        else if (hover_ == H_SETTINGS_TAB && hoverVal_ == i)
+            p.fillRound(r.x, r.y, r.w, r.h, 9*s, theme(rgba(0x3c,0x43,0x4f),rgba(0xe2,0xe9,0xf3)));
+        drawIcon(p, ticons[i], r.x+17*s, r.y+17*s, 15*s, on ? kAccent : kSub);
+        {
+            const char* tt = T(tz[i],te[i]);
+            p.text(r.x+32*s, inkTextY(r.y, r.h, tt, kFontSmall, .9f), tt, on ? kAccent : kSub, kFontSmall, .9f);
+        }
+    }
+    // ---- scrollable content ----
+    const float cx0 = sbW + 10*s, cy0 = titleH + 8*s;
+    const float cw = VW - cx0 - 14*s, ch = VH - cy0 - 10*s;
+    settingsScroll_ = clampf(settingsScroll_, 0.f, settingsMaxScroll_);
+    float cy = cy0 + 8*s - settingsScroll_;
     auto group = [&](const char* zh, const char* en) {
-        p.text(x+20*s, centerY(cy, 20*s, kFontSmall, 1.f), T(zh,en), kAccent); cy += 24*s;
-        p.fillRect(int(x+18*s), int(cy-6*s), int(w-36*s), 1, theme(rgba(0x3a,0x40,0x4a),rgba(0xe2,0xe8,0xf1)));
+        {
+            const char* tt = T(zh,en);
+            p.text(cx0+8*s, inkTextY(cy, 20*s, tt, kFontSmall, 1.f), tt, kAccent);
+        }
+        cy += 24*s;
+        p.fillRect(int(cx0+6*s), int(cy-6*s), int(cw-12*s), 1, theme(rgba(0x3a,0x40,0x4a),rgba(0xe2,0xe8,0xf1)));
         cy += 8*s;
     };
-    auto row = [&](const char* zh, const char* en, float yy) { p.text(x+22*s, centerY(yy, 26*s, kFontLarge, .84f), T(zh,en), fg, kFontLarge, .84f); };
-    group("外观", "Appearance");
-    row("深色主题", "Dark theme", cy); drawToggle(p, x+w-66*s, cy-2*s, dark_, H_TOGGLE_THEME); cy += 34*s;
-    row("工具栏停靠", "Toolbar dock", cy); cy += 30*s;
-    const char* dz[] = {"居中","贴底","左侧"}; const char* de[] = {"Float","Bar","Left"};
-    for (int i = 0; i < 3; ++i) {
-        FRect r = {x+20*s+i*96*s, cy, 88*s, 28*s}; pushHit(r, H_DOCK, i);
-        drawButton(p, r, T(dz[i],de[i]), dock_==i ? rgba(0x10,0x28,0x2a) : fg, dock_==i ? kAccent : theme(rgba(0x33,0x38,0x42),rgba(0xe9,0xee,0xf6)), dock_==i);
-        cy = cy;
+    auto row = [&](const char* zh, const char* en, float yy) {
+        {
+            const char* tt = T(zh,en);
+            p.text(cx0+10*s, inkTextY(yy, 26*s, tt, kFontLarge, .84f), tt, fg, kFontLarge, .84f);
+        }
+    };
+    p.setClip(int(cx0), int(cy0), int(cw), int(ch));
+    if (settingsTab_ == 0) {
+        group("外观", "Appearance");
+        row("深色主题", "Dark theme", cy); drawToggle(p, cx0+cw-56*s, cy-2*s, dark_, H_TOGGLE_THEME); cy += 34*s;
+        row("工具栏停靠", "Toolbar dock", cy); cy += 30*s;
+        const char* dz[] = {"居中","贴底","左侧"}; const char* de[] = {"Float","Bar","Left"};
+        for (int i = 0; i < 3; ++i) {
+            FRect r = {cx0+8*s+i*86*s, cy, 80*s, 28*s}; pushHit(r, H_DOCK, i);
+            drawButton(p, r, T(dz[i],de[i]), dock_==i ? rgba(0x10,0x28,0x2a) : fg,
+                       dock_==i ? kAccent : theme(rgba(0x33,0x38,0x42),rgba(0xe9,0xee,0xf6)), dock_==i);
+        }
+        cy += 36*s;
+        row("主题色", "Theme color", cy); cy += 34*s;
+        for (int i = 0; i < 6; ++i) {
+            FRect r = {cx0+10*s+i*42*s, cy, 34*s, 26*s}; pushHit(r, H_ACCENT, i);
+            p.fillRound(r.x, r.y, r.w, r.h, 7*s, kAccentChoices[i]);
+            if (g_accent == kAccentChoices[i]) p.strokeRound(r.x-2*s, r.y-2*s, r.w+4*s, r.h+4*s, 9*s, 2*s, theme(kWhite, rgba(0x1e,0x26,0x32)));
+            else if (hover_==H_ACCENT && hoverVal_==i) p.glow(r.x+r.w*.5f, r.y+r.h*.5f, 26*s, withA(kAccentChoices[i],60));
+        }
+        cy += 44*s;
+        drawSlider(p, cx0+10*s, cy+14*s, cw-20*s, (uiScale_-.8f)/.6f, H_SCALE, T("无级缩放","Stepless scaling")); cy += 46*s;
+        drawSlider(p, cx0+10*s, cy+14*s, cw-20*s, (opacity_-.5f)/.5f, H_OPACITY, T("工具栏透明度","Toolbar opacity")); cy += 40*s;
+        row("开机自启", "Launch at login", cy);
+        drawToggle(p, cx0+cw-56*s, cy-2*s, autostart_, H_TOGGLE_AUTOSTART); cy += 34*s;
+    } else if (settingsTab_ == 1) {
+        group("书写", "Writing");
+        struct Tg { const char* zh,*en; bool* v; int id; };
+        Tg tgs[] = {{"智能绘图","Smart drawing",&smartDraw_,H_TOGGLE_SMART},
+                    {"手掌橡皮","Palm eraser",&palmErase_,H_TOGGLE_PALM},
+                    {"笔速橡皮","Pen-speed eraser",&penSpeedErase_,H_TOGGLE_PSPEED},
+                    {"压感支持","Pressure support",&pressure_,H_TOGGLE_PRESSURE}};
+        for (auto& tg : tgs) { row(tg.zh,tg.en,cy); drawToggle(p, cx0+cw-56*s, cy-2*s, *tg.v, tg.id); cy += 34*s; }
+    } else if (settingsTab_ == 2) {
+        group("语言", "Language");
+        {
+            const char* tt = T("界面语言（20 种）","Interface language (20)");
+            p.text(cx0+10*s, inkTextY(cy, 20*s, tt, kFontSmall, 1.f), tt, kSub);
+        }
+        cy += 26*s;
+        int cols = 1; float bw = (cw-20*s)/cols;
+        for (int i = 0; i < 20; ++i) {
+            int col = i%cols, rowi = i/cols;
+            FRect r = {cx0+8*s+col*bw, cy+rowi*32*s, bw-6*s, 27*s}; pushHit(r, H_LANG, i);
+            bool on = (g_lang == LANG_ZH && i==0) || (g_lang == LANG_EN && i==3);
+            if (on) p.fillRound(r.x, r.y, r.w, r.h, 6*s, withA(kAccent, 55));
+            else if (hover_==H_LANG && hoverVal_==i) p.fillRound(r.x, r.y, r.w, r.h, 6*s, theme(rgba(0x3c,0x43,0x4f),rgba(0xe2,0xe9,0xf3)));
+            p.text(r.x+5*s, inkTextY(r.y, r.h, langName(i), kFontSmall, .8f), langName(i), on ? kAccent : kSub, kFontSmall, .8f);
+        }
+        cy += 20*32*s;
+    } else {
+        group("关于", "About");
+        {
+            const char* l1 = "FluentTeach 1.0  ·  Fluid ink";
+            const char* l2 = T("原生 C++ · 无运行时依赖","Native C++ · No runtime");
+            const char* l3 = T("内存 < 30 MB · 安装体积 < 50 MB","RAM < 30 MB · Size < 50 MB");
+            p.text(cx0+10*s, inkTextY(cy, 20*s, l1, kFontSmall, .95f), l1, kSub, kFontSmall, .95f); cy += 24*s;
+            p.text(cx0+10*s, inkTextY(cy, 20*s, l2, kFontSmall, .9f), l2, kSub, kFontSmall, .9f); cy += 22*s;
+            p.text(cx0+10*s, inkTextY(cy, 20*s, l3, kFontSmall, .9f), l3, kSub, kFontSmall, .9f); cy += 26*s;
+        }
     }
-    cy += 36*s;
-    row("主题色", "Theme color", cy); cy += 34*s;
-    for (int i = 0; i < 6; ++i) {
-        FRect r = {x+22*s+i*46*s, cy, 38*s, 26*s}; pushHit(r, H_ACCENT, i);
-        p.fillRound(r.x, r.y, r.w, r.h, 7*s, kAccentChoices[i]);
-        if (g_accent == kAccentChoices[i]) p.strokeRound(r.x-2*s, r.y-2*s, r.w+4*s, r.h+4*s, 9*s, 2*s, theme(kWhite, rgba(0x1e,0x26,0x32)));
-        else if (hover_==H_ACCENT && hoverVal_==i) p.glow(r.x+r.w*.5f, r.y+r.h*.5f, 26*s, withA(kAccentChoices[i],60));
+    p.clearClip();
+    float totalH = (cy - (cy0 + 8*s - settingsScroll_)) + 12*s;
+    settingsMaxScroll_ = std::max(0.f, totalH - ch);
+    settingsScroll_ = clampf(settingsScroll_, 0.f, settingsMaxScroll_);
+    if (settingsMaxScroll_ > 0) {
+        float trackX = VW - 8*s, trackY = cy0, trackH = ch;
+        p.fillRound(trackX, trackY, 4*s, trackH, 2*s, theme(rgba(0x3a,0x40,0x4a),rgba(0xd8,0xe0,0xeb)));
+        float thumbH = std::max(28.f*s, trackH * ch / (ch + settingsMaxScroll_));
+        float thumbY = trackY + (trackH - thumbH) * (settingsScroll_ / settingsMaxScroll_);
+        p.fillRound(trackX, thumbY, 4*s, thumbH, 2*s, withA(kAccent, 210));
+        pushHit({trackX-8*s, trackY, 20*s, trackH}, H_SETTINGS_SCROLL, 0);
     }
-    cy += 44*s;
-    drawSlider(p, x+22*s, cy+14*s, w-44*s, (uiScale_-.8f)/.6f, H_SCALE, T("无级缩放","Stepless scaling")); cy += 46*s;
-    drawSlider(p, x+22*s, cy+14*s, w-44*s, (opacity_-.5f)/.5f, H_OPACITY, T("工具栏透明度","Toolbar opacity")); cy += 40*s;
-    group("书写", "Writing");
-    struct Tg { const char* zh,*en; bool* v; int id; };
-    Tg tgs[] = {{"智能绘图","Smart drawing",&smartDraw_,H_TOGGLE_SMART},
-                {"手掌橡皮","Palm eraser",&palmErase_,H_TOGGLE_PALM},
-                {"笔速橡皮","Pen-speed eraser",&penSpeedErase_,H_TOGGLE_PSPEED},
-                {"压感支持","Pressure support",&pressure_,H_TOGGLE_PRESSURE}};
-    for (auto& tg : tgs) { row(tg.zh,tg.en,cy); drawToggle(p, x+w-66*s, cy-2*s, *tg.v, tg.id); cy += 30*s; }
-    group("语言", "Language");
-    p.text(x+22*s, cy, T("界面语言（20 种）","Interface language (20)"), kSub); cy += 22*s;
-    for (int i = 0; i < 20; ++i) {
-        int col = i%2, rowi = i/2;
-        if (rowi > 3) break;  // compact view, top 8
-        FRect r = {x+20*s+col*146*s, cy+rowi*25*s, 140*s, 23*s}; pushHit(r, H_LANG, i);
-        bool on = (g_lang == LANG_ZH && i==0) || (g_lang == LANG_EN && i==3);
-        if (on) p.fillRound(r.x, r.y, r.w, r.h, 6*s, withA(kAccent, 55));
-        else if (hover_==H_LANG && hoverVal_==i) p.fillRound(r.x, r.y, r.w, r.h, 6*s, theme(rgba(0x3c,0x43,0x4f),rgba(0xe2,0xe9,0xf3)));
-        p.text(r.x+6*s, centerY(r.y, r.h, kFontSmall, .82f), langName(i), on ? kAccent : kSub, kFontSmall, .82f);
-    }
-    cy += 4*25*s + 6*s;
-    group("关于", "About");
-    p.text(x+22*s, cy, "FluentTeach 1.0  ·  Fluid ink", kSub, kFontSmall, .95f); cy += 18*s;
-    p.text(x+22*s, cy, T("原生 C++ · 无运行时依赖","Native C++ · No runtime"), kSub, kFontSmall, .9f); cy += 18*s;
-    p.text(x+22*s, cy, T("内存 < 30 MB · 安装体积 < 50 MB","RAM < 30 MB · Size < 50 MB"), kSub, kFontSmall, .9f);
-
+    settingsX_ = 0; settingsY_ = 0;
 }
 
 // ---------------- help ----------------
@@ -494,7 +750,7 @@ void App::drawTimerFull(Painter& p) {
 void App::drawTimer(Painter& p) {
     if (!timerOpen_ || timerFull_) return;
     float s = uiScale_;
-    float w = 272*s, h = (timerMode_==1 ? 344.f : 250.f)*s;
+    float w = timerPanelW(), h = timerPanelH();
     float x = timerX_ >= 0 ? timerX_ : (W_ - w)*.5f;
     float y = timerY_ >= 0 ? timerY_ : (H_ - h)*.5f;
     x = clampf(x, 4*s, std::max(4*s, W_-w-4*s));
@@ -565,7 +821,27 @@ void App::drawTimer(Painter& p) {
         drawButton(p, b1, timerRunning_ ? T("暂停","Pause") : T("开始","Start"), fg,
                    theme(rgba(0x33,0x38,0x42),rgba(0xe9,0xee,0xf6)), false);
         drawButton(p, b2, T("重置","Reset"), fg, theme(rgba(0x33,0x38,0x42),rgba(0xe9,0xee,0xf6)), false);
-        FRect bf = {x+16*s, y+300*s, w-32*s, 34*s}; pushHit(bf, H_TIMER_FULL, 0);
+        // Seewo-style presets and +/- minute adjustment.
+        p.text(x+16*s, y+298*s, T("预设时间","Presets"), kSub, kFontSmall, .88f);
+        static const int presets[] = {1, 3, 5, 10, 15, 30};
+        float pw = (w-32*s-5*5*s)/6.f;
+        for (int i = 0; i < 6; ++i) {
+            FRect r = {x+16*s+i*(pw+5*s), y+318*s, pw, 28*s};
+            pushHit(r, H_TIMER_PRESET, presets[i]);
+            char lab[16]; snprintf(lab, sizeof(lab), "%d", presets[i]);
+            bool on = int(timerDuration_/60 + .5) == presets[i] && int(timerDuration_) % 60 == 0;
+            drawButton(p, r, lab, on ? rgba(0x10,0x28,0x2a) : fg,
+                       on ? kAccent : theme(rgba(0x33,0x38,0x42),rgba(0xe9,0xee,0xf6)), false);
+        }
+        // +/- keys straddle the current duration (step = 1 minute).
+        FRect m = {x+16*s, y+352*s, 44*s, 30*s}, pl = {x+w-60*s, y+352*s, 44*s, 30*s};
+        pushHit(m, H_TIMER_MINUS, 0); pushHit(pl, H_TIMER_PLUS, 0);
+        drawButton(p, m, "-", fg, theme(rgba(0x33,0x38,0x42),rgba(0xe9,0xee,0xf6)), false);
+        drawButton(p, pl, "+", fg, theme(rgba(0x33,0x38,0x42),rgba(0xe9,0xee,0xf6)), false);
+        char d[32]; snprintf(d, sizeof(d), T("%d 分钟","%d min"), int(timerDuration_/60 + .5));
+        p.text(inkTextX(x+60*s, w-120*s, d, kFontSmall, .9f),
+               inkTextY(y+352*s, 30*s, d, kFontSmall, .9f), d, kSub, kFontSmall, .9f);
+        FRect bf = {x+16*s, y+390*s, w-32*s, 32*s}; pushHit(bf, H_TIMER_FULL, 0);
         drawButton(p, bf, T("全屏","Fullscreen"), fg, theme(rgba(0x33,0x38,0x42),rgba(0xe9,0xee,0xf6)), false);
         return;
     }
@@ -599,15 +875,6 @@ void App::drawTimer(Painter& p) {
     drawButton(p, b2, T("重置","Reset"), fg, theme(rgba(0x33,0x38,0x42),rgba(0xe9,0xee,0xf6)), false);
     FRect bf = {x+16*s, y+192*s, 112*s, 34*s}; pushHit(bf, H_TIMER_FULL, 0);
     drawButton(p, bf, T("全屏","Fullscreen"), fg, theme(rgba(0x33,0x38,0x42),rgba(0xe9,0xee,0xf6)), false);
-    if (timerMode_ == 1) {
-        FRect m = {x+140*s, y+192*s, 30*s, 34*s}, pl = {x+222*s, y+192*s, 30*s, 34*s};
-        pushHit(m, H_TIMER_MINUS, 0); pushHit(pl, H_TIMER_PLUS, 0);
-        drawButton(p, m, "-", fg, theme(rgba(0x33,0x38,0x42),rgba(0xe9,0xee,0xf6)), false);
-        drawButton(p, pl, "+", fg, theme(rgba(0x33,0x38,0x42),rgba(0xe9,0xee,0xf6)), false);
-        char d[32]; snprintf(d, sizeof(d), "%dm", int(timerDuration_/60));
-        float dw2 = p.textW(d, kFontSmall, .9f);
-        p.text(x+185*s-dw2*.5f, y+202*s, d, kSub, kFontSmall, .9f);
-    }
 }
 
 // ---------------- full UI frame ----------------
@@ -622,18 +889,25 @@ void App::drawUi() {
         p.fillCircle(laser_[i].x, laser_[i].y, 3.4f*s, rgba(0xff,0x66,0x66,uint8_t(230*a)));
     }
     if (drawing_) drawStroke(p, cur_, true);       // live ink prediction preview
-    if (!settings_) {           // native Settings window owns the screen; no overlay chrome
-        drawTopBar(p);
-        drawToolbar(p);
-        drawAreaRect(p);
-        drawPopover(p);          // popover above the bar, topmost hit priority
-        float pageAlpha = springHint_.x;
-        drawPageCtl(p, pageAlpha);
-        drawMore(p, springMore_.x);
-        if (help_) drawHelp(p);
-        drawTimer(p);
-        drawTimerFull(p);  // fullscreen overlay on top of everything
+    // The floating toolbar stays visible even while the (separate) Settings
+    // window is open -- no overlay chrome is hidden by a modal flag.
+    drawSelection(p);
+    drawToolbar(p);
+    drawAreaRect(p);
+    if (selectRect_) {
+        float x0=std::min(selX0_,selX1_), y0=std::min(selY0_,selY1_);
+        float w=std::fabs(selX1_-selX0_), h=std::fabs(selY1_-selY0_);
+        if (w>2 && h>2) { p.fillRound(x0,y0,w,h,4*s,withA(kAccent,26));
+                          p.strokeRound(x0,y0,w,h,4*s,1.4f*s,withA(kAccent,210)); }
     }
+    drawPopover(p);          // popover above the bar, topmost hit priority
+    float pageAlpha = springHint_.x;
+    drawPageCtl(p, pageAlpha);
+    drawMore(p, springMore_.x);
+    if (help_) drawHelp(p);
+    drawTimer(p);
+    drawEraserCursor(p);
+    drawTimerFull(p);  // fullscreen overlay on top of everything
     // toast
     if (!toast_.empty() && t_ < toastUntil_) {
         float a = clampf(float(toastUntil_ - t_)/.5f, 0.f, 1.f);

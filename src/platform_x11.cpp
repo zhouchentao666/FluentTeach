@@ -11,8 +11,20 @@
 #include <algorithm>
 #include <unistd.h>
 #include <dlfcn.h>
+#include <fstream>
+#include <sys/stat.h>
+#include <cstdio>
 
 namespace ft {
+
+// freedesktop.org autostart: ~/.config/autostart/FluentTeach.desktop
+static std::string autoStartPath() { return homeDir() + "/.config/autostart/FluentTeach.desktop"; }
+static std::string selfExePath() {
+    char b[4096] = {};
+    ssize_t n = readlink("/proc/self/exe", b, sizeof(b) - 1);
+    if (n > 0) { b[n] = 0; return b; }
+    return "FluentTeach";
+}
 
 class X11Platform : public Platform {
 public:
@@ -69,19 +81,42 @@ public:
         XFlush(dpy_);
     }
     void setClickThrough(bool on) override { click_ = on; }  // compositor-dependent on X11
+    void setPassthroughRects(bool on, const std::vector<Rect>& rects) override {
+        passthrough_ = on;
+        shapeCombine(on, rects);
+    }
     void setPassthrough(bool on, const Rect& keep) override {
         passthrough_ = on;
-        // XShape input shape, loaded dynamically so no extra link dependency.
+        std::vector<Rect> v; if (on) v.push_back(keep);
+        shapeCombine(on, v);
+        // (kept for API compatibility; shapeCombine does the real work)
+        (void)keep;
+    }
+    void shapeCombine(bool on, const std::vector<Rect>& rects) {
         struct XR { short x, y; unsigned short w, h; };
         typedef void (*ShapeFn)(Display*, Window, int, int, int, XR*, int, int, int);
         static void* lib = dlopen("libXext.so.6", RTLD_LAZY);
         static ShapeFn fn = lib ? (ShapeFn)dlsym(lib, "XShapeCombineRectangles") : nullptr;
         if (!fn || !win_) return;
-        XR r = on ? XR{short(keep.x), short(keep.y), (unsigned short)keep.w, (unsigned short)keep.h}
-                  : XR{0, 0, (unsigned short)w_, (unsigned short)h_};
-        fn(dpy_, win_, 2 /*ShapeInput*/, 0, 0, &r, 1, 0 /*ShapeSet*/, 0);
+        std::vector<XR> rs;
+        if (on) for (const Rect& r : rects)
+            rs.push_back(XR{short(r.x), short(r.y), (unsigned short)std::max(1,r.w), (unsigned short)std::max(1,r.h)});
+        else rs.push_back(XR{0, 0, (unsigned short)w_, (unsigned short)h_});
+        fn(dpy_, win_, 2 /*ShapeInput*/, 0, 0, rs.data(), int(rs.size()), 0 /*ShapeSet*/, 0);
         XFlush(dpy_);
     }
+    void auxStartDrag(int sx, int sy) override {
+        grabX_ = sx - auxWinX_; grabY_ = sy - auxWinY_;
+    }
+    void auxDrag(int sx, int sy) override {
+        if (!auxWin_) return;
+        // Absolute target from the platform's own tracked position: no
+        // XGetWindowAttributes round trip (whose stale value caused drift).
+        auxWinX_ = sx - grabX_; auxWinY_ = sy - grabY_;
+        XMoveWindow(dpy_, auxWin_, auxWinX_, auxWinY_);
+        XFlush(dpy_);
+    }
+    void auxMove(int dx, int dy) override { auxDrag(auxWinX_ + grabX_ + dx, auxWinY_ + grabY_ + dy); }
     void resize(int w, int h, int style) override {
         bool layered = style == WIN_OVERLAY;
         layered_ = layered;
@@ -110,13 +145,19 @@ public:
         if (!auxWin_) {
             int sw = DisplayWidth(dpy_, screen_), sh = DisplayHeight(dpy_, screen_);
             auxW_ = w; auxH_ = h;
+            auxWinX_ = (sw-w)/2; auxWinY_ = (sh-h)/2;
             auxWin_ = XCreateSimpleWindow(dpy_, RootWindow(dpy_, screen_),
-                                          (sw-w)/2, (sh-h)/2, w, h, 0, 0, 0xf7f9fd);
+                                          auxWinX_, auxWinY_, w, h, 0, 0, 0xf7f9fd);
             XStoreName(dpy_, auxWin_, "FluentTeach - Settings");
             XSelectInput(dpy_, auxWin_, ExposureMask | KeyPressMask | ButtonPressMask |
                          ButtonReleaseMask | PointerMotionMask | StructureNotifyMask);
             XSetWMProtocols(dpy_, auxWin_, &wmDelete_, 1);
             XSetTransientForHint(dpy_, auxWin_, win_);
+            // Custom (self-drawn) window chrome: ask the WM not to decorate.
+            Atom mh = XInternAtom(dpy_, "_MOTIF_WM_HINTS", False);
+            if (mh) { long hints[5] = {2, 0, 0, 0, 0};
+                XChangeProperty(dpy_, auxWin_, mh, mh, 32, PropModeReplace,
+                                (unsigned char*)hints, 5); }
             XMapWindow(dpy_, auxWin_);
             Atom st = XInternAtom(dpy_, "_NET_WM_STATE", False);
             Atom above = XInternAtom(dpy_, "_NET_WM_STATE_ABOVE", False);
@@ -139,6 +180,32 @@ public:
         XFlush(dpy_);
     }
     void openUrl(const char* url) override { (void)url; }  // no desktop integration on headless X11
+    bool autoStart() override {
+        std::ifstream f(autoStartPath());
+        if (!f) return false;
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.find("X-GNOME-Autostart-enabled=false") != std::string::npos) return false;
+        }
+        return true;
+    }
+    bool setAutoStart(bool on) override {
+        const std::string path = autoStartPath();
+        if (!on) { std::remove(path.c_str()); return true; }
+        const std::string dir = homeDir() + "/.config", sub = dir + "/autostart";
+        mkdir(dir.c_str(), 0700);
+        mkdir(sub.c_str(), 0700);
+        std::ofstream f(path, std::ios::binary | std::ios::trunc);
+        if (!f) return false;
+        f << "[Desktop Entry]\n"
+             "Type=Application\n"
+             "Name=FluentTeach\n"
+             "Comment=Floating toolbar for desktop annotation\n"
+             "Exec=" << selfExePath() << "\n"
+             "Terminal=false\n"
+             "X-GNOME-Autostart-enabled=true\n";
+        return true;
+    }
     void quit() override { quit_ = true; }
 
 private:
@@ -186,11 +253,15 @@ private:
             if (xe.xbutton.button == 4 || xe.xbutton.button == 5) {
                 e.kind = EV_WHEEL; e.wheel = xe.xbutton.button == 4 ? 120.f : -120.f;
             } else { e.kind = EV_DOWN; e.button = xe.xbutton.button == 1 ? 0 : xe.xbutton.button == 3 ? 1 : 2; }
-            e.x = xe.xbutton.x; e.y = xe.xbutton.y; break;
+            e.x = xe.xbutton.x; e.y = xe.xbutton.y;
+            e.sx = xe.xbutton.x_root; e.sy = xe.xbutton.y_root; break;
         case ButtonRelease:
             if (xe.xbutton.button == 4 || xe.xbutton.button == 5) break;
-            e.kind = EV_UP; e.x = xe.xbutton.x; e.y = xe.xbutton.y; break;
-        case MotionNotify: e.kind = EV_MOVE; e.x = xe.xmotion.x; e.y = xe.xmotion.y; break;
+            e.kind = EV_UP; e.x = xe.xbutton.x; e.y = xe.xbutton.y;
+            e.sx = xe.xbutton.x_root; e.sy = xe.xbutton.y_root; break;
+        case MotionNotify:
+            e.kind = EV_MOVE; e.x = xe.xmotion.x; e.y = xe.xmotion.y;
+            e.sx = xe.xmotion.x_root; e.sy = xe.xmotion.y_root; break;
         case ConfigureNotify:
             if (xe.xany.window != win_) break;
             if (xe.xconfigure.width > 16 && xe.xconfigure.height > 16 &&
@@ -212,6 +283,7 @@ private:
     XImage* img_ = nullptr; Atom wmDelete_ = 0;
     std::vector<uint32_t> buf_; int w_ = 0, h_ = 0;
     Window auxWin_ = 0; GC auxGC_ = nullptr; XImage* auxImg_ = nullptr;
+    int auxWinX_ = 0, auxWinY_ = 0, grabX_ = 0, grabY_ = 0;
     std::vector<uint32_t> auxBuf_; int auxW_ = 0, auxH_ = 0;
     bool layered_ = false, topmost_ = false, click_ = false, passthrough_ = false, quit_ = false;
     std::deque<Event> queue_;
